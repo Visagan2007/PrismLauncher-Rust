@@ -1511,7 +1511,7 @@ impl Launcher {
             let modal_frame = egui::Frame::new()
                 .fill(modal_fill)
                 .stroke(modal_stroke)
-                .corner_radius(dialog_style.radius.unwrap_or(8))
+                .corner_radius(dialog_style.radius.unwrap_or(CornerRadius::same(8)))
                 .inner_margin(modal_margin);
             let modal_area = egui::Modal::default_area(Id::new(id))
                 .constrain(true)

@@ -47,12 +47,12 @@ mod trash;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use archive::ArchiveKind;
+pub(crate) use archive::{ArchiveKind, plain_copy_entry};
 pub(crate) use linked_copy::{CopyCapabilities, InstanceCopyMode};
 #[cfg(windows)]
 pub(crate) use linked_copy::run_internal_link_helper;
 pub(crate) use flame_export::FlameExportOptions;
-use archive::{copy_directory, plain_copy_entry, safe_zip_path};
+use archive::{copy_directory, safe_zip_path};
 pub(crate) use atlauncher::{
     AtlAsset, AtlInstallOptions, atlauncher_loader_choices, atlauncher_selected_mods,
     download_atlauncher_asset_for_job, validate_atlauncher_manual_file,
@@ -156,8 +156,26 @@ pub(crate) struct InstanceCopyOptions<'a> {
     pub copy_screenshots: bool,
 }
 
+/// Qt's case-insensitive QRegularExpression supports PCRE2 lookarounds and
+/// backreferences. Match UTF-8 subjects and treat an engine error as no match.
+pub(crate) struct PathFilter(pcre2::bytes::Regex);
+
+impl PathFilter {
+    pub(crate) fn new(pattern: &str) -> Result<Self> {
+        Ok(Self(pcre2::bytes::RegexBuilder::new()
+            .utf(true)
+            .caseless(true)
+            .jit_if_available(true)
+            .build(pattern)?))
+    }
+
+    pub(crate) fn is_match(&self, text: &str) -> bool {
+        self.0.is_match(text.as_bytes()).unwrap_or(false)
+    }
+}
+
 impl InstanceCopyOptions<'_> {
-    fn excluded_paths(&self) -> Result<Option<regex::Regex>> {
+    fn excluded_paths(&self) -> Result<Option<PathFilter>> {
         let mut excluded = Vec::new();
         for (keep, paths) in [
             (self.copy_saves, &["saves"][..]),
@@ -180,10 +198,7 @@ impl InstanceCopyOptions<'_> {
         }
         // Prism searches the relative copy path for these case-insensitive patterns.
         let pattern = format!("[.]?minecraft/(?:{})", excluded.join("|"));
-        let filter = regex::RegexBuilder::new(&pattern)
-            .case_insensitive(true)
-            .build()?;
-        Ok(Some(filter))
+        Ok(Some(PathFilter::new(&pattern)?))
     }
 }
 

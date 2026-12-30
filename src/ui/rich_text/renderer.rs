@@ -4,8 +4,10 @@ use std::sync::Arc;
 use eframe::egui::{self, Color32, Margin, RichText, Stroke, Ui};
 use egui::cache::{ComputerMut, FrameCache};
 
+use crate::ui::theme::{ResolvedTheme, stylesheet::{WidgetState, WidgetStyle}};
 use super::parser::parse;
-use super::{Block, ImageStatus, InlineSpan, get_or_load_image};
+use super::style::Alignment;
+use super::{Block, ImageDimensions, ImageStatus, InlineSpan, get_or_load_image};
 
 #[derive(Default)]
 struct ParseRichText;
@@ -14,6 +16,49 @@ impl ComputerMut<&str, Arc<[Block]>> for ParseRichText {
     fn compute(&mut self, input: &str) -> Arc<[Block]> {
         parse(input).into()
     }
+}
+
+pub fn render_pack_description(ui: &mut Ui, input: &str) {
+    render_description(ui, input, &["QWidget", "QFrame", "QAbstractScrollArea", "QTextEdit", "QTextBrowser"]);
+}
+
+pub fn render_project_description(ui: &mut Ui, input: &str) {
+    render_description(ui, input, &[
+        "QWidget", "QFrame", "QAbstractScrollArea", "QTextEdit", "QTextBrowser", "ProjectDescriptionPage",
+    ]);
+}
+
+fn render_description(ui: &mut Ui, input: &str, classes: &[&str]) {
+    let theme = ResolvedTheme::from_ctx(ui.ctx());
+    let state = WidgetState::default().with(WidgetState::DISABLED, !ui.is_enabled());
+    let style = theme.scoped_widget(classes, &[], None, Some("packDescription"), state);
+    render_document(ui, input, &style);
+}
+
+fn render_document(ui: &mut Ui, input: &str, style: &WidgetStyle) {
+    if style.foreground.is_none() && style.background.is_none() && style.padding.is_none()
+        && !style.has_border() && !style.has_font()
+    {
+        render(ui, input);
+        return;
+    }
+    let [top, right, bottom, left] = style.padding_sides(egui::Vec2::ZERO).map(|px| px.round() as i8);
+    let frame = egui::Frame::NONE
+        .inner_margin(Margin { left, right, top, bottom })
+        .corner_radius(style.radius.unwrap_or_default())
+        .fill(style.background.unwrap_or(Color32::TRANSPARENT))
+        .stroke(style.stroke(Stroke::NONE));
+    frame.show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        if let Some(color) = style.foreground {
+            ui.visuals_mut().override_text_color = Some(color);
+        }
+        if style.has_font() {
+            let font = style.font(ui, egui::TextStyle::Body.resolve(ui.style()));
+            ui.style_mut().text_styles.insert(egui::TextStyle::Body, font);
+        }
+        render(ui, input);
+    });
 }
 
 pub fn render(ui: &mut Ui, input: &str) {
@@ -27,23 +72,23 @@ pub fn render_blocks(ui: &mut Ui, blocks: &[Block]) {
     let avail_w = (ui.available_width() - 8.0).max(60.0);
     let mut idx = 0;
     while idx < blocks.len() {
-        if let Block::Image { centered, .. } = &blocks[idx] {
-            let run_centered = *centered;
+        if let Block::Image { alignment, .. } = &blocks[idx] {
+            let alignment = *alignment;
             let mut end = idx + 1;
             while end < blocks.len()
-                && matches!(&blocks[end], Block::Image { centered: c, .. } if *c == run_centered)
+                && matches!(&blocks[end], Block::Image { alignment: other, .. } if *other == alignment)
             {
                 end += 1;
             }
             let run = &blocks[idx..end];
-            let all_compact = run.len() > 1
+            let all_compact = alignment != Alignment::Right && run.len() > 1
                 && run.iter().all(|b| {
-                    let Block::Image { url, .. } = b else {
+                    let Block::Image { url, dimensions, .. } = b else {
                         return false;
                     };
                     match get_or_load_image(ui.ctx(), url, false) {
                         ImageStatus::Ready(tex) => {
-                            let sz = tex.size_vec2();
+                            let sz = image_display_size(tex.size_vec2(), *dimensions, avail_w);
                             sz.y <= 56.0 && sz.x <= avail_w * 0.75
                         }
                         ImageStatus::Loading | ImageStatus::Failed => true,
@@ -54,17 +99,13 @@ pub fn render_blocks(ui: &mut Ui, blocks: &[Block]) {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                         for b in run {
-                            if let Block::Image { url, alt, link_url, .. } = b {
-                                render_image(ui, url, alt, link_url.as_deref(), false);
+                            if let Block::Image { url, alt, link_url, dimensions, .. } = b {
+                                render_image(ui, url, alt, link_url.as_deref(), *dimensions, Alignment::Left);
                             }
                         }
                     });
                 };
-                if run_centered {
-                    ui.vertical_centered(paint);
-                } else {
-                    paint(ui);
-                }
+                with_alignment(ui, alignment, paint);
                 idx = end;
                 continue;
             }
@@ -76,48 +117,29 @@ pub fn render_blocks(ui: &mut Ui, blocks: &[Block]) {
 
 pub fn render_block(ui: &mut Ui, block: &Block) {
     match block {
-        Block::Heading { level, spans } => {
+        Block::Heading { level, spans, alignment } => {
             ui.add_space(match level {
                 1 => 8.0,
                 2 => 6.0,
                 3 => 4.0,
                 _ => 2.0,
             });
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                for span in spans {
-                    match span {
-                        InlineSpan::Link { text, url } => {
-                            let text = RichText::new(text)
-                                .size(heading_size(*level))
-                                .strong()
-                                .color(ui.visuals().hyperlink_color);
-                            ui.hyperlink_to(text, url);
-                        }
-                        _ => {
-                            let text = RichText::new(span_text(span))
-                                .size(heading_size(*level))
-                                .strong();
-                            ui.label(text);
-                        }
-                    }
-                }
-            });
+            render_text_chunk(ui, spans, *alignment, Some(heading_size(*level)));
             ui.add_space(match level {
                 1 => 4.0,
                 2 => 3.0,
                 _ => 1.0,
             });
         }
-        Block::Image { url, alt, link_url, centered } => {
-            render_image(ui, url, alt, link_url.as_deref(), *centered);
+        Block::Image { url, alt, link_url, alignment, dimensions } => {
+            render_image(ui, url, alt, link_url.as_deref(), *dimensions, *alignment);
         }
-        Block::Paragraph { spans, centered } => {
+        Block::Paragraph { spans, alignment } => {
             if spans.is_empty() {
                 ui.add_space(3.0);
                 return;
             }
-            render_spans_flow(ui, spans, *centered);
+            render_spans_flow(ui, spans, *alignment);
         }
         Block::Quote { lines } => {
             let quote_color = ui.visuals().hyperlink_color;
@@ -132,7 +154,7 @@ pub fn render_block(ui: &mut Ui, block: &Block) {
                 .show(ui, |ui| {
                     ui.vertical(|ui| {
                         for line in lines {
-                            render_spans_flow(ui, line, false);
+                            render_spans_flow(ui, line, Alignment::Left);
                         }
                     });
                 });
@@ -150,7 +172,7 @@ pub fn render_block(ui: &mut Ui, block: &Block) {
                         let bullet_color = ui.visuals().hyperlink_color;
                         ui.label(RichText::new(bullet).color(bullet_color).strong());
                         ui.vertical(|ui| {
-                            render_spans_flow(ui, item, false);
+                            render_spans_flow(ui, item, Alignment::Left);
                         });
                     });
                 }
@@ -181,7 +203,7 @@ pub fn render_block(ui: &mut Ui, block: &Block) {
                             for row in rows {
                                 for cell in row {
                                     ui.horizontal(|ui| {
-                                        render_spans_flow(ui, cell, false);
+                                        render_spans_flow(ui, cell, Alignment::Left);
                                     });
                                 }
                                 ui.end_row();
@@ -246,17 +268,45 @@ fn span_text(span: &InlineSpan) -> &str {
         | InlineSpan::Italic(s)
         | InlineSpan::BoldItalic(s)
         | InlineSpan::Code(s)
-        | InlineSpan::Link { text: s, .. } => s,
+        | InlineSpan::Link { text: s, .. }
+        | InlineSpan::Styled { text: s, .. } => s,
         InlineSpan::Image { alt, .. } => alt,
     }
 }
 
-pub fn render_image(
+pub(super) fn image_display_size(
+    intrinsic: egui::Vec2,
+    dimensions: ImageDimensions,
+    available_width: f32,
+) -> egui::Vec2 {
+    let size = match (dimensions.width, dimensions.height) {
+        (Some(width), Some(height)) => egui::vec2(width, height),
+        (Some(width), None) => intrinsic * (width / intrinsic.x),
+        (None, Some(height)) => intrinsic * (height / intrinsic.y),
+        (None, None) => intrinsic,
+    };
+    if size.x > available_width {
+        size * (available_width / size.x)
+    } else {
+        size
+    }
+}
+
+fn with_alignment(ui: &mut Ui, alignment: Alignment, paint: impl FnOnce(&mut Ui)) {
+    match alignment {
+        Alignment::Center => { ui.vertical_centered(paint); }
+        Alignment::Right => { ui.with_layout(egui::Layout::top_down(egui::Align::RIGHT), paint); }
+        Alignment::Left | Alignment::Justify => paint(ui),
+    }
+}
+
+fn render_image(
     ui: &mut Ui,
     url: &str,
     alt: &str,
     link_url: Option<&str>,
-    centered: bool,
+    dimensions: ImageDimensions,
+    alignment: Alignment,
 ) {
     if url.trim().is_empty() {
         return;
@@ -267,14 +317,8 @@ pub fn render_image(
     let status = get_or_load_image(ui.ctx(), url, visible);
     match status {
         ImageStatus::Ready(texture) => {
-            let tex_size = texture.size_vec2();
-            let available_w = (ui.available_width() - 8.0).max(60.0);
-            let display_size = if tex_size.x > available_w && tex_size.x > 0.0 {
-                let scale = available_w / tex_size.x;
-                egui::vec2(available_w, (tex_size.y * scale).max(1.0))
-            } else {
-                tex_size
-            };
+            let available_w = (ui.available_width() - 8.0).max(1.0);
+            let display_size = image_display_size(texture.size_vec2(), dimensions, available_w);
 
             let add_content = |ui: &mut Ui| {
                 let img_widget = egui::Image::new((texture.id(), display_size))
@@ -298,11 +342,7 @@ pub fn render_image(
             };
 
             ui.add_space(2.0);
-            if centered {
-                ui.vertical_centered(|ui| add_content(ui));
-            } else {
-                add_content(ui);
-            }
+            with_alignment(ui, alignment, add_content);
             ui.add_space(2.0);
         }
         ImageStatus::Loading => {
@@ -333,11 +373,7 @@ pub fn render_image(
                         });
                     });
             };
-            if centered {
-                ui.vertical_centered(|ui| add_loading(ui));
-            } else {
-                add_loading(ui);
-            }
+            with_alignment(ui, alignment, add_loading);
             ui.add_space(2.0);
         }
         ImageStatus::Failed => {
@@ -347,26 +383,22 @@ pub fn render_image(
             } else {
                 "🖼 [Image] ↗".to_owned()
             };
-            if centered {
-                ui.vertical_centered(|ui| {
-                    ui.hyperlink_to(label, target);
-                });
-            } else {
+            with_alignment(ui, alignment, |ui| {
                 ui.hyperlink_to(label, target);
-            }
+            });
         }
     }
 }
 
-fn render_spans_flow(ui: &mut Ui, spans: &[InlineSpan], centered: bool) {
+fn render_spans_flow(ui: &mut Ui, spans: &[InlineSpan], alignment: Alignment) {
     if spans.is_empty() {
         return;
     }
 
     if spans.len() == 1
-        && let InlineSpan::Image { alt, url, link_url } = &spans[0]
+        && let InlineSpan::Image { alt, url, link_url, dimensions } = &spans[0]
     {
-        render_image(ui, url, alt, link_url.as_deref(), centered);
+        render_image(ui, url, alt, link_url.as_deref(), *dimensions, alignment);
         return;
     }
 
@@ -390,62 +422,78 @@ fn render_spans_flow(ui: &mut Ui, spans: &[InlineSpan], centered: bool) {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                     for span in image_slice {
-                        if let InlineSpan::Image { alt, url, link_url } = span {
-                            render_image(ui, url, alt, link_url.as_deref(), false);
+                        if let InlineSpan::Image { alt, url, link_url, dimensions } = span {
+                            render_image(ui, url, alt, link_url.as_deref(), *dimensions, Alignment::Left);
                         }
                     }
                 });
             };
-            if centered {
-                ui.vertical_centered(paint_images);
-            } else {
-                paint_images(ui);
-            }
+            with_alignment(ui, alignment, paint_images);
             idx = end;
         } else {
             let mut end = idx + 1;
             while end < spans.len() && !matches!(spans[end], InlineSpan::Image { .. }) {
                 end += 1;
             }
-            render_text_chunk(ui, &spans[idx..end], centered);
+            render_text_chunk(ui, &spans[idx..end], alignment, None);
             idx = end;
         }
     }
 }
 
-fn render_text_chunk(ui: &mut Ui, spans: &[InlineSpan], centered: bool) {
-    let add_spans = |ui: &mut Ui| {
+fn rich_span<'a>(ui: &Ui, span: &'a InlineSpan, heading: Option<f32>) -> (RichText, Option<&'a str>) {
+    let mut text = RichText::new(span_text(span));
+    if let Some(size) = heading {
+        text = text.strong().size(size);
+    }
+    match span {
+        InlineSpan::Bold(_) => (text.strong(), None),
+        InlineSpan::Italic(_) => (text.italics(), None),
+        InlineSpan::BoldItalic(_) => (text.strong().italics(), None),
+        InlineSpan::Code(_) => (text.monospace().background_color(ui.visuals().code_bg_color), None),
+        InlineSpan::Link { url, .. } => (text, Some(url)),
+        InlineSpan::Styled { style, url, .. } => (style.render(ui, text), url.as_deref()),
+        _ => (text, None),
+    }
+}
+
+fn render_text_chunk(ui: &mut Ui, spans: &[InlineSpan], alignment: Alignment, heading: Option<f32>) {
+    let align = match alignment {
+        Alignment::Center => egui::Align::Center,
+        Alignment::Right => egui::Align::Max,
+        Alignment::Left | Alignment::Justify => egui::Align::Min,
+    };
+    let has_links = spans.iter().any(|span| matches!(span,
+        InlineSpan::Link { .. } | InlineSpan::Styled { url: Some(_), .. }
+    ));
+    if !has_links {
+        // A single layout keeps mixed sizes on the same baseline and wraps paragraphs
+        // as a unit. Let egui align each wrapped line and justify whole paragraphs.
+        let mut job = egui::text::LayoutJob::default();
+        for span in spans {
+            rich_span(ui, span, heading).0.append_to(
+                &mut job, ui.style(), egui::FontSelection::Default, egui::Align::BOTTOM,
+            );
+        }
+        let layout = egui::Layout::top_down(align).with_cross_justify(alignment == Alignment::Justify);
+        ui.with_layout(layout, |ui| {
+            ui.add(egui::Label::new(job).wrap());
+        });
+        return;
+    }
+
+    // Use actual hyperlink widgets for keyboard navigation, selection and tooltips.
+    ui.with_layout(egui::Layout::top_down(align), |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             for span in spans {
-                match span {
-                    InlineSpan::Text(t) => {
-                        ui.label(t);
-                    }
-                    InlineSpan::Bold(t) => {
-                        ui.label(RichText::new(t).strong());
-                    }
-                    InlineSpan::Italic(t) => {
-                        ui.label(RichText::new(t).italics());
-                    }
-                    InlineSpan::BoldItalic(t) => {
-                        ui.label(RichText::new(t).strong().italics());
-                    }
-                    InlineSpan::Code(t) => {
-                        ui.label(RichText::new(t).monospace().background_color(ui.visuals().code_bg_color));
-                    }
-                    InlineSpan::Link { text, url } => {
-                        ui.hyperlink_to(text, url);
-                    }
-                    InlineSpan::Image { .. } => {}
+                let (text, url) = rich_span(ui, span, heading);
+                if let Some(url) = url {
+                    ui.hyperlink_to(text, url);
+                } else {
+                    ui.label(text);
                 }
             }
         });
-    };
-
-    if centered {
-        ui.vertical_centered(|ui| add_spans(ui));
-    } else {
-        add_spans(ui);
-    }
+    });
 }

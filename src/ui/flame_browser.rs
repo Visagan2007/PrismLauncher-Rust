@@ -545,12 +545,12 @@ impl FlameBrowser {
         ui.separator();
         if let Some(description) = &pack.description {
             if !description.trim().is_empty() {
-                super::rich_text::render(ui, description);
+                super::rich_text::render_project_description(ui, description);
             } else {
-                super::rich_text::render(ui, &pack.summary);
+                super::rich_text::render_project_description(ui, &pack.summary);
             }
         } else {
-            super::rich_text::render(ui, &pack.summary);
+            super::rich_text::render_project_description(ui, &pack.summary);
         }
     }
 

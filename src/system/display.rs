@@ -212,7 +212,167 @@ fn physical_window_rect(
     (rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "linux")]
+thread_local! {
+    static X11_WINDOW: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn capture_x11_window(frame: &eframe::Frame) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    // Keep only the server-side XID, never a pointer borrowed from the frame.
+    let window = match frame.window_handle().map(|handle| handle.as_raw()) {
+        Ok(RawWindowHandle::Xlib(handle)) => u32::try_from(handle.window).ok(),
+        Ok(RawWindowHandle::Xcb(handle)) => Some(handle.window.get()),
+        _ => None,
+    };
+    X11_WINDOW.set(window);
+}
+
+#[cfg(target_os = "linux")]
+fn x11_content_size(window: u32) -> Option<(u32, u32)> {
+    use x11rb::protocol::{randr::ConnectionExt as _, xproto::{AtomEnum, ConnectionExt as _}};
+
+    let (connection, _) = x11rb::connect(None).ok()?;
+    let geometry = connection.get_geometry(window).ok()?.reply().ok()?;
+    let root = geometry.root;
+    let property = |window, name: &[u8], offset, count| {
+        let atom = connection.intern_atom(true, name).ok()?.reply().ok()?.atom;
+        if atom == 0 { return None; }
+        let reply = connection.get_property(false, window, atom, AtomEnum::CARDINAL, offset, count)
+            .ok()?.reply().ok()?;
+        let values: Vec<_> = reply.value32()?.collect();
+        (values.len() == count as usize).then_some(values)
+    };
+    let desktop = property(root, b"_NET_CURRENT_DESKTOP", 0, 1)?[0];
+    let work = property(root, b"_NET_WORKAREA", desktop.checked_mul(4)?, 4)?;
+    let mut area = [work[0] as i32, work[1] as i32, i32::try_from(work[2]).ok()?, i32::try_from(work[3]).ok()?];
+    // EWMH work areas span the virtual desktop. Clip to the monitor containing
+    // the launcher, preferring the primary monitor if the window is off-screen.
+    if let Some(reply) = connection.randr_get_monitors(root, true).ok().and_then(|cookie| cookie.reply().ok()) {
+        let position = connection.translate_coordinates(window, root, 0, 0).ok()?.reply().ok()?;
+        let x = i32::from(position.dst_x) + i32::from(geometry.width) / 2;
+        let y = i32::from(position.dst_y) + i32::from(geometry.height) / 2;
+        let monitor = reply.monitors.iter().find(|m| {
+            (0..i32::from(m.width)).contains(&(x - i32::from(m.x)))
+                && (0..i32::from(m.height)).contains(&(y - i32::from(m.y)))
+        }).or_else(|| reply.monitors.iter().find(|m| m.primary))?;
+        area = intersect_work_area(area, [
+            monitor.x.into(), monitor.y.into(), monitor.width.into(), monitor.height.into(),
+        ])?;
+    }
+    let frame = property(window, b"_NET_FRAME_EXTENTS", 0, 4).unwrap_or_default();
+    let margins = match frame.as_slice() {
+        [left, right, top, bottom] => (
+            i32::try_from(left.checked_add(*right)?).ok()?,
+            i32::try_from(top.checked_add(*bottom)?).ok()?,
+        ),
+        _ => (0, 0),
+    };
+    game_content_pixels((area[2], area[3]), margins)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn intersect_work_area(work: [i32; 4], monitor: [i32; 4]) -> Option<[i32; 4]> {
+    let mut bounds = [0; 4];
+    for i in 0..2 {
+        let start = work[i].max(monitor[i]);
+        let end = work[i].checked_add(work[i + 2])?.min(monitor[i].checked_add(monitor[i + 2])?);
+        if start >= end { return None; }
+        bounds[i] = start;
+        bounds[i + 2] = end.checked_sub(start)?;
+    }
+    Some(bounds)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_content_size() -> Option<(u32, u32)> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSScreen};
+
+    let main = MainThreadMarker::new()?;
+    let application = NSApplication::sharedApplication(main);
+    let window = application.mainWindow().or_else(|| application.keyWindow())?;
+    let screen = window.screen().or_else(|| NSScreen::mainScreen(main))?;
+    // AppKit's visible frame excludes the menu bar and Dock. Convert the
+    // resulting content rectangle to backing pixels once, without UI zoom.
+    let content = window.contentRectForFrameRect(screen.visibleFrame());
+    let scale = screen.backingScaleFactor();
+    let size = content.size;
+    game_content_pixels(((size.width * scale).round() as i32, (size.height * scale).round() as i32), (0, 0))
+}
+
+/// Qt Wayland reports output geometry as the available geometry. Prism then
+/// subtracts the main-window decorations, using logical coordinates for both.
+#[cfg(target_os = "linux")]
+pub(crate) fn wayland_game_content_size(ctx: &eframe::egui::Context) -> Option<(u32, u32)> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let window = eframe::native_window::for_viewport(ctx, eframe::egui::ViewportId::ROOT)?;
+    if !matches!(window.window_handle().ok()?.as_raw(), RawWindowHandle::Wayland(_)) {
+        return None;
+    }
+    // Wayland has no primary-output flag. Qt uses its first initialized output.
+    let monitor = window.available_monitors().next().or_else(|| window.current_monitor())?;
+    let output = monitor.size();
+    let inner = window.inner_size();
+    let outer = window.outer_size();
+    wayland_output_content_size(
+        (output.width, output.height),
+        monitor.scale_factor(),
+        (outer.width.saturating_sub(inner.width), outer.height.saturating_sub(inner.height)),
+        window.scale_factor(),
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn wayland_output_content_size(
+    output: (u32, u32),
+    output_scale: f64,
+    frame: (u32, u32),
+    window_scale: f64,
+) -> Option<(u32, u32)> {
+    if !(output_scale.is_finite() && output_scale > 0.0 && window_scale.is_finite() && window_scale > 0.0) {
+        return None;
+    }
+    let logical = |(width, height): (u32, u32), scale: f64| {
+        ((f64::from(width) / scale).round() as i32, (f64::from(height) / scale).round() as i32)
+    };
+    game_content_pixels(logical(output, output_scale), logical(frame, window_scale))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn maximized_game_content_size(
+    viewport: &eframe::egui::ViewportInfo,
+    pixels_per_point: f32,
+) -> Option<(u32, u32)> {
+    #[cfg(target_os = "macos")]
+    if let Some(size) = macos_content_size() {
+        return Some(size);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(size) = X11_WINDOW.get().and_then(x11_content_size) {
+        return Some(size);
+    }
+    // Wayland has no global work-area API. A maximized viewport already
+    // reports the compositor's usable content size, including panel insets.
+    if viewport.maximized == Some(true) && !viewport.fullscreen.unwrap_or(false) {
+        return viewport_content_size(viewport, pixels_per_point);
+    }
+    None
+}
+
+#[cfg(any(not(windows), test))]
+fn viewport_content_size(viewport: &eframe::egui::ViewportInfo, pixels_per_point: f32) -> Option<(u32, u32)> {
+    let rect = viewport.inner_rect?;
+    if !rect.is_finite() || !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
+        return None;
+    }
+    let pixels = |value: f32| (value * pixels_per_point).round() as i32;
+    game_content_pixels((pixels(rect.width()), pixels(rect.height())), (0, 0))
+}
+
 fn game_content_pixels(work_area: (i32, i32), frame: (i32, i32)) -> Option<(u32, u32)> {
     let size = |available: i32, margin: i32| {
         let value = u32::try_from(available.checked_sub(margin)?).ok()?;
@@ -233,12 +393,39 @@ mod tests {
         assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] > 0 && pixel[0] != pixel[2]));
     }
 
-    #[cfg(windows)]
     #[test]
     fn maximized_game_size_keeps_physical_pixels_at_high_dpi() {
         assert_eq!(game_content_pixels((2560, 1528), (22, 57)), Some((2538, 1471)));
         assert_eq!(game_content_pixels((1920, 1040), (16, 39)), Some((1904, 1001)));
         assert_eq!(game_content_pixels((12, 40), (12, 42)), None);
+    }
+
+    #[test]
+    fn maximized_work_area_is_clipped_to_one_monitor() {
+        let desktop = [0, 28, 4480, 1372];
+        assert_eq!(intersect_work_area(desktop, [1920, 0, 2560, 1440]), Some([1920, 28, 2560, 1372]));
+        assert_eq!(intersect_work_area(desktop, [0, 0, 1920, 1080]), Some([0, 28, 1920, 1052]));
+        assert_eq!(intersect_work_area(desktop, [-1280, 0, 1280, 720]), None);
+        assert_eq!(intersect_work_area([1, 0, i32::MAX, 400], desktop), None);
+    }
+
+    #[test]
+    fn wayland_game_size_subtracts_logical_decorations_at_independent_scales() {
+        assert_eq!(wayland_output_content_size((3840, 2160), 2.0, (10, 48), 1.25), Some((1912, 1042)));
+        assert_eq!(wayland_output_content_size((1920, 1080), 1.0, (0, 0), 1.0), Some((1920, 1080)));
+        assert_eq!(wayland_output_content_size((1920, 1080), f64::NAN, (0, 0), 1.0), None);
+    }
+
+    #[test]
+    fn maximized_viewport_size_uses_content_area_and_scale() {
+        use eframe::egui::{Rect, ViewportInfo, Pos2, vec2};
+        let viewport = ViewportInfo {
+            inner_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1536.0, 810.0))),
+            ..Default::default()
+        };
+        assert_eq!(viewport_content_size(&viewport, 1.25), Some((1920, 1013)));
+        assert_eq!(viewport_content_size(&viewport, f32::NAN), None);
+        assert_eq!(viewport_content_size(&ViewportInfo::default(), 1.0), None);
     }
 
     #[cfg(windows)]

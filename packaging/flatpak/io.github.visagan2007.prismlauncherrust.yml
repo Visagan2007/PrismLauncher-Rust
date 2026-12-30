@@ -1,0 +1,42 @@
+id: io.github.visagan2007.prismlauncherrust
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: prism-rust
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=x11
+  - --socket=wayland
+  - --socket=pulseaudio
+  - --device=dri
+  - --filesystem=xdg-download:ro
+  - --filesystem=~/.ftba:ro
+  - --filesystem=xdg-run/app/com.discordapp.Discord:create
+  - --filesystem=/sys/kernel/mm/hugepages:ro
+  - --filesystem=/sys/kernel/mm/transparent_hugepage:ro
+modules:
+  - name: xrandr
+    buildsystem: autotools
+    sources:
+      - type: archive
+        url: https://xorg.freedesktop.org/archive/individual/app/xrandr-1.5.4.tar.xz
+        sha256: 2cafccb2aaf2491a4068676117a0d4f90ab307724b96fffc54cd1da953779400
+    cleanup:
+      - /share/man
+      - /bin/xkeystone
+  - name: prism-rust
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        CARGO_NET_OFFLINE: 'true'
+        CARGO_TARGET_DIR: target
+    build-commands:
+      - cargo build --locked --offline --release --jobs "$FLATPAK_BUILDER_N_JOBS"
+      - sh scripts/install-linux.sh target/release/PrismLauncher-Rust "$(cat package-version)" /app ''
+    sources:
+      - type: dir
+        path: source

@@ -277,6 +277,7 @@ mod tests {
             let libraries = root.path().join("libraries");
             let mut game = Vec::new();
             let mut loader = LoaderProfile {
+                extras: Default::default(),
                 inherits_from: "1.20.1".into(),
                 main_class: "fixture.Game".into(),
                 libraries: vec![

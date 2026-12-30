@@ -1,5 +1,6 @@
 use super::parser::{decode_html_entities, extract_clean_url, parse};
 use super::*;
+use super::style::Alignment;
 
 
     #[test]
@@ -26,6 +27,86 @@ use super::*;
         } else {
             panic!("Expected Block::Image, got {:?}", blocks[0]);
         }
+    }
+
+    #[test]
+    fn linked_html_image_uses_inner_alignment_and_declared_size() {
+        let blocks = parse(r#"<div align="center"><p style="text-align:right"><a title="A > B" href=https://example.invalid/home><img src=https://example.invalid/badge.png alt="A &amp; B" width=90 height=35></a></p></div>"#);
+        let [Block::Image { url, alt, link_url, dimensions, alignment: Alignment::Right }] = blocks.as_slice() else {
+            panic!("Expected a right-aligned linked badge, got {blocks:?}");
+        };
+        assert_eq!(url, "https://example.invalid/badge.png");
+        assert_eq!(link_url.as_deref(), Some("https://example.invalid/home"));
+        assert_eq!(alt, "A & B");
+        let intrinsic = egui::vec2(200.0, 100.0);
+        assert_eq!(renderer::image_display_size(intrinsic, *dimensions, 120.0), egui::vec2(90.0, 35.0));
+        assert_eq!(renderer::image_display_size(intrinsic, *dimensions, 45.0), egui::vec2(45.0, 17.5));
+        assert_eq!(
+            renderer::image_display_size(intrinsic, ImageDimensions { width: None, height: Some(25.0) }, 120.0),
+            egui::vec2(50.0, 25.0),
+        );
+    }
+
+    #[test]
+    fn linked_images_preserve_neighboring_text_and_badges() {
+        let blocks = parse(r#"<a href="https://example.invalid"><img src="https://example.invalid/a"><img src="https://example.invalid/b">See both</a>"#);
+        let [Block::Paragraph { spans, .. }] = blocks.as_slice() else {
+            panic!("Expected a mixed paragraph, got {blocks:?}");
+        };
+        assert_eq!(spans.len(), 3);
+        for span in &spans[..2] {
+            assert!(matches!(span, InlineSpan::Image { link_url: Some(url), .. } if url == "https://example.invalid"));
+        }
+        assert!(matches!(&spans[2], InlineSpan::Link { text, .. } if text == "See both"));
+    }
+
+    #[test]
+    fn container_carries_its_font_and_alignment_across_paragraphs_and_restores_parent() {
+        let blocks = parse(r#"<div align="right" style="color:red;font-size:18px"><p>First</p><p>Next</p></div><p>Outside</p>"#);
+        let [first, second, Block::Paragraph { alignment: Alignment::Left, spans }] = blocks.as_slice() else {
+            panic!("Expected three paragraphs: {blocks:?}");
+        };
+        assert!(matches!(spans.as_slice(), [InlineSpan::Text(text)] if text == "Outside"));
+        for block in [first, second] {
+            let Block::Paragraph { alignment: Alignment::Right, spans } = block else {
+                panic!("Lost container alignment: {block:?}");
+            };
+            assert!(matches!(spans.as_slice(), [InlineSpan::Styled { style, .. }]
+                if style.color == Some(egui::Color32::RED) && style.size == Some(18.0)));
+        }
+    }
+
+    #[test]
+    fn provider_list_preserves_item_styles_and_following_image() {
+        let blocks = parse(r#"<ul class="features"><li style="color:red">First</li><li>Second
+            <i>line</i></li></ul><img src="https://example.invalid/badge.png">"#);
+        let [Block::List { ordered: false, items }, Block::Image { .. }] = blocks.as_slice() else {
+            panic!("Expected separate list and badge, got {blocks:?}");
+        };
+        assert_eq!(items.len(), 2);
+        assert!(matches!(&items[0][..], [InlineSpan::Styled { text, style, .. }]
+            if text == "First" && style.color == Some(egui::Color32::RED)));
+        assert!(matches!(&items[1][..], [InlineSpan::Text(text), InlineSpan::Styled { style, .. }]
+            if text == "Second " && style.italic));
+        let numbered = parse("<OL><LI>One</LI><LI>Two</LI></OL>");
+        assert!(matches!(numbered.as_slice(), [Block::List { ordered: true, items }] if items.len() == 2));
+    }
+
+    #[test]
+    fn adjacent_html_paragraphs_keep_their_own_alignment() {
+        let blocks = parse("<h2 align=center>Heading</h2><p align=right>First</p><p align=left>Second</p>");
+        assert!(matches!(blocks.as_slice(), [
+            Block::Heading { alignment: Alignment::Center, .. },
+            Block::Paragraph { alignment: Alignment::Right, .. },
+            Block::Paragraph { alignment: Alignment::Left, .. },
+        ]));
+    }
+
+    #[test]
+    fn inline_code_keeps_literal_tags_and_comments_in_mixed_content() {
+        let spans = parser::parse_inline("<p>Use `<b><!-- example --></b>`<BR/>then continue.</p>");
+        assert!(matches!(&spans[1], InlineSpan::Styled { text, style, .. } if text == "<b><!-- example --></b>" && style.code));
+        assert!(matches!(&spans[2], InlineSpan::Text(text) if text == "\n"));
     }
 
     #[test]
@@ -78,6 +159,31 @@ All the Mods 9: Expert is a rebuilt, GregTech-driven take on"#;
     }
 
     #[test]
+    fn html_styles_are_inherited_and_restored_across_nested_spans() {
+        let blocks = parse(r##"<div align="right" style="color:#123456;font-size:12pt"><font face="Courier New" color="red" size="5"><b>Outer <span style="color:rgb(10,20,30);text-decoration:underline line-through;font-style:italic;background-color:#fff">Inner</span> Outer</b></font>End</div>
+<p style="text-align: justify">Explanation</p>"##);
+        let Block::Paragraph { spans, alignment: Alignment::Right } = &blocks[0] else {
+            panic!("Expected right-aligned block");
+        };
+        assert_eq!(spans.len(), 4);
+        let InlineSpan::Styled { text, style, .. } = &spans[1] else { panic!("Missing nested style") };
+        assert_eq!(text, "Inner");
+        assert!(style.bold && style.italic && style.underline && style.strike);
+        assert_eq!(style.family.as_deref(), Some("Courier New"));
+        assert_eq!(style.color, Some(egui::Color32::from_rgb(10, 20, 30)));
+        assert_eq!(style.background, Some(egui::Color32::WHITE));
+        assert!(style.size.unwrap() > 16.0);
+        let InlineSpan::Styled { style: outer, .. } = &spans[2] else { panic!("Missing outer style") };
+        assert!(outer.bold && !outer.italic && !outer.underline);
+        assert_eq!(outer.color, Some(egui::Color32::RED));
+        let InlineSpan::Styled { style: end, .. } = &spans[3] else { panic!("Missing paragraph style") };
+        assert_eq!(end.size, Some(16.0));
+        assert_eq!(end.color, Some(egui::Color32::from_rgb(18, 52, 86)));
+        assert!(!end.bold && end.family.is_none());
+        assert!(matches!(blocks[1], Block::Paragraph { alignment: Alignment::Justify, .. }));
+    }
+
+    #[test]
     fn test_parse_cobblemon_divider() {
         let snippet = r#"<p><center><span><em><img src="https://gitlab.com/cable-mc/cobblemon-assets/-/raw/master/graphics/cobblemon_divider.png?ref_type=heads" /></em></span></center></p>"#;
         let blocks = parse(snippet);
@@ -115,17 +221,17 @@ All the Mods 9: Expert is a rebuilt, GregTech-driven take on"#;
         assert_eq!(blocks.len(), 7);
 
         // 1. Linked Discord badge
-        if let Block::Image { url, link_url, centered, .. } = &blocks[0] {
+        if let Block::Image { url, link_url, alignment, .. } = &blocks[0] {
             assert_eq!(url, "https://media.forgecdn.net/attachments/description/123/discord.png");
             assert_eq!(link_url.as_deref(), Some("https://discord.com/invite/StW3Q5K8dJ"));
-            assert!(centered);
+            assert_eq!(*alignment, Alignment::Center);
         } else {
             panic!("Expected linked Discord image, got {:?}", blocks[0]);
         }
 
         // 2. Centered announcement text
-        if let Block::Paragraph { spans, centered } = &blocks[1] {
-            assert!(centered);
+        if let Block::Paragraph { spans, alignment } = &blocks[1] {
+            assert_eq!(*alignment, Alignment::Center);
             assert_eq!(spans.len(), 1);
             if let InlineSpan::Text(t) = &spans[0] {
                 assert!(t.contains("Version 2.1 is OUT"));
@@ -139,8 +245,8 @@ All the Mods 9: Expert is a rebuilt, GregTech-driven take on"#;
         }
 
         // 3. Centered Spotify link
-        if let Block::Paragraph { spans, centered } = &blocks[2] {
-            assert!(centered);
+        if let Block::Paragraph { spans, alignment } = &blocks[2] {
+            assert_eq!(*alignment, Alignment::Center);
             assert_eq!(spans.len(), 1);
             if let InlineSpan::Link { text, url } = &spans[0] {
                 assert_eq!(text, "Link to the Official OST!");
@@ -153,9 +259,10 @@ All the Mods 9: Expert is a rebuilt, GregTech-driven take on"#;
         }
 
         // 4. Centered Italic 1
-        if let Block::Paragraph { spans, centered } = &blocks[3] {
-            assert!(centered);
-            if let InlineSpan::Italic(t) = &spans[0] {
+        if let Block::Paragraph { spans, alignment } = &blocks[3] {
+            assert_eq!(*alignment, Alignment::Center);
+            if let InlineSpan::Styled { text: t, style, .. } = &spans[0] {
+                assert!(style.italic);
                 assert!(t.contains("Waking up on a planet"));
             } else {
                 panic!("Expected Italic span, got {:?}", spans[0]);
@@ -165,9 +272,10 @@ All the Mods 9: Expert is a rebuilt, GregTech-driven take on"#;
         }
 
         // 5. Centered Italic 2
-        if let Block::Paragraph { spans, centered } = &blocks[4] {
-            assert!(centered);
-            if let InlineSpan::Italic(t) = &spans[0] {
+        if let Block::Paragraph { spans, alignment } = &blocks[4] {
+            assert_eq!(*alignment, Alignment::Center);
+            if let InlineSpan::Styled { text: t, style, .. } = &spans[0] {
+                assert!(style.italic);
                 assert!(t.contains("The cogwheels must turn"));
             } else {
                 panic!("Expected Italic span, got {:?}", spans[0]);
@@ -177,18 +285,18 @@ All the Mods 9: Expert is a rebuilt, GregTech-driven take on"#;
         }
 
         // 6. Centered Summary Banner
-        if let Block::Image { url, alt, centered, link_url } = &blocks[5] {
+        if let Block::Image { url, alt, alignment, link_url, .. } = &blocks[5] {
             assert_eq!(url, "https://media.forgecdn.net/attachments/description/123/astral_summary.png");
             assert_eq!(alt, "Create: Astral Summary");
-            assert!(centered);
+            assert_eq!(*alignment, Alignment::Center);
             assert!(link_url.is_none());
         } else {
             panic!("Expected centered banner image, got {:?}", blocks[5]);
         }
 
         // 7. Centered question paragraph
-        if let Block::Paragraph { spans, centered } = &blocks[6] {
-            assert!(centered);
+        if let Block::Paragraph { spans, alignment } = &blocks[6] {
+            assert_eq!(*alignment, Alignment::Center);
             if let InlineSpan::Text(t) = &spans[0] {
                 assert!(t.contains("Are you disappointed"));
                 assert!(!t.contains("<p"));
@@ -239,8 +347,8 @@ All the Mods 9: Expert is a rebuilt, GregTech-driven take on"#;
         let snippet = r#"<p style="text-align:center"> <a href="/linkout?remoteUrl=https%253a%252f%252fopen.spotify.com%252falbum%252f5z6NRIdWGJ6tpRC36mrxx3%253fsi%253dFTIZfVr4RYOH4SWWqvD6WA" rel="nofollow">Link to the Official OST!</a> </p>"#;
         let blocks = parse(snippet);
         assert_eq!(blocks.len(), 1);
-        if let Block::Paragraph { spans, centered } = &blocks[0] {
-            assert!(centered);
+        if let Block::Paragraph { spans, alignment } = &blocks[0] {
+            assert_eq!(*alignment, Alignment::Center);
             let link = spans.iter().find(|s| matches!(s, InlineSpan::Link { .. }));
             assert!(link.is_some(), "Expected Link span in {:?}", spans);
             if let Some(InlineSpan::Link { text, url }) = link {
@@ -257,10 +365,13 @@ All the Mods 9: Expert is a rebuilt, GregTech-driven take on"#;
         let snippet = r#"<p style="text-align:center"><span style="font-size:14px;color:#000"><strong><span style="font-size:18px"><a href="/linkout?remoteUrl=https%253a%252f%252fopen.spotify.com%252falbum%252f5z6NRIdWGJ6tpRC36mrxx3%253fsi%253dFTIZfVr4RYOH4SWWqvD6WA" rel="nofollow"><span style="color:#36f">Link to the Official OST!</span></a></span></strong></span></p>"#;
         let blocks = parse(snippet);
         assert_eq!(blocks.len(), 1);
-        if let Block::Paragraph { spans, centered } = &blocks[0] {
-            assert!(centered);
+        if let Block::Paragraph { spans, alignment } = &blocks[0] {
+            assert_eq!(*alignment, Alignment::Center);
             assert_eq!(spans.len(), 1);
-            if let InlineSpan::Link { text, url } = &spans[0] {
+            if let InlineSpan::Styled { text, url: Some(url), style } = &spans[0] {
+                assert_eq!(style.size, Some(18.0));
+                assert_eq!(style.color, Some(egui::Color32::from_rgb(51, 102, 255)));
+                assert!(style.bold);
                 assert_eq!(text, "Link to the Official OST!");
                 assert_eq!(url, "https://open.spotify.com/album/5z6NRIdWGJ6tpRC36mrxx3?si=FTIZfVr4RYOH4SWWqvD6WA");
             } else {
@@ -280,7 +391,7 @@ All the Mods 9: Expert is a rebuilt, GregTech-driven take on"#;
             let has_spotify_link = blocks.iter().any(|b| {
                 if let Block::Paragraph { spans, .. } = b {
                     spans.iter().any(|s| match s {
-                        InlineSpan::Link { text, .. } => text.contains("Official OST"),
+                        InlineSpan::Link { text, .. } | InlineSpan::Styled { text, url: Some(_), .. } => text.contains("Official OST"),
                         _ => false,
                     })
                 } else {

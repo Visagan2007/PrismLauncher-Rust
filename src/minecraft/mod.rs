@@ -4,6 +4,7 @@ use std::time::Duration;
 
 mod assets_libs;
 pub(crate) mod custom_commands;
+mod component_profile;
 mod launch;
 mod legacy_applet;
 mod legacy_lwjgl;

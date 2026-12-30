@@ -147,7 +147,10 @@ fn offline_launch_passes_exact_classpath_and_quick_play_argv() -> Result<()> {
     native["path"] = native_path.into();
     vanilla.push(serde_json::json!({
         "name": "org.prismfixture:native:1",
-        "natives": {"windows": "fixture", "linux": "fixture", "osx": "fixture"},
+        "natives": {
+            "windows": "fixture", "linux": "fixture", "osx": "fixture",
+            "freebsd": "fixture", "openbsd": "fixture"
+        },
         "downloads": {"classifiers": {"fixture": native}}
     }));
     let metadata = serde_json::to_vec(&serde_json::json!({
@@ -910,6 +913,37 @@ fn launch_manifest_reuses_fresh_and_offline_version_lists() -> Result<()> {
 
     file.set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))?;
     assert_eq!(launch_manifest(&client, &url, root.path(), "fixture", &cancelled, true)?.versions[0].id, "fixture");
+    Ok(())
+}
+
+#[test]
+fn resolves_legacy_asset_ids_using_only_verified_cached_descriptors() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let versions = root.path().join("versions");
+    let alias = "1.8";
+    let cached = versions.join(alias);
+    fs::create_dir_all(&cached)?;
+    let profile = serde_json::to_vec(&serde_json::json!({
+        "id": alias, "type": "release", "mainClass": "fixture.Main",
+        "assetIndex": {"id": alias, "size": 100, "sha1": "a".repeat(40),
+            "url": "https://piston-meta.mojang.com/fixture-index.json"},
+        "downloads": {"client": {"size": 1, "sha1": "b".repeat(40),
+            "url": "https://piston-data.mojang.com/fixture-client.jar"}}
+    }))?;
+    let path = cached.join(format!("{alias}.json"));
+    fs::write(&path, &profile)?;
+    fs::write(versions.join("version_manifest_v2.json"), serde_json::json!({
+        "versions": [{"id": alias, "type": "release", "sha1": format!("{:x}", Sha1::digest(&profile)),
+            "url": "https://piston-meta.mojang.com/fixture-version.json"}]
+    }).to_string())?;
+    let cancelled = AtomicBool::new(false);
+    let client = download_client()?;
+    let resolve = || super::loaders::resolve_legacy_asset_index(
+        &client, root.path(), "unlisted-version", alias, &cancelled, true,
+    );
+    assert_eq!(resolve()?.file.sha1, "a".repeat(40));
+    fs::write(&path, b"{}")?;
+    assert!(resolve().is_err());
     Ok(())
 }
 

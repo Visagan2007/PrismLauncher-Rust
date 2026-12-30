@@ -347,7 +347,7 @@ pub enum ResourcePackFormat {
 }
 
 impl ResourceEntry {
-    pub(crate) fn matches_filter(&self, kind: ResourceKind, filter: &regex::Regex) -> bool {
+    pub(crate) fn matches_filter(&self, kind: ResourceKind, filter: &super::PathFilter) -> bool {
         if filter.is_match(&self.name)
             || filter.is_match(&self.file_name)
             || filter.is_match(self.effective_version())

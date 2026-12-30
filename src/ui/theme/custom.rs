@@ -325,7 +325,10 @@ fn load_manifest_theme(
         let path = root.join(qss_rel).canonicalize().ok()?;
         if !path.starts_with(&root) || path.metadata().ok()?.len() > 4 * 1024 * 1024 { return None; }
         let source = fs::read_to_string(path).ok()?;
-        Some(StyleSheet::parse(&source, &root))
+        Some(StyleSheet::parse(&source, &root).with_palette(
+            &active,
+            super::fade_inactive(&active, fade_amount, fade_color),
+        ))
     }).unwrap_or_default();
     apply_qss_color_hints(&sheet, &mut active, &overridden);
 
@@ -386,7 +389,10 @@ fn load_qss_theme(path: &Path, dark_base: &PaletteRoles) -> Option<CustomThemeEn
     let name = path.file_stem()?.to_str()?.to_owned();
     if path.metadata().ok()?.len() > 4 * 1024 * 1024 { return None; }
     let qss_src = fs::read_to_string(path).ok()?;
-    let sheet = StyleSheet::parse(&qss_src, path.parent()?);
+    let sheet = StyleSheet::parse(&qss_src, path.parent()?).with_palette(
+        dark_base,
+        super::fade_inactive(dark_base, 0.5, dark_base.window),
+    );
 
     let mut active = dark_base.clone();
     let overridden = OverriddenRoles::default();
@@ -506,6 +512,11 @@ fn apply_qss_color_hints(sheet: &StyleSheet, roles: &mut PaletteRoles, locked: &
         )
     {
         roles.highlighted_text = c;
+    }
+    if !locked.placeholder_text
+        && let Some(c) = lookup(&["QLineEdit", "QTextEdit", "QPlainTextEdit"], &["placeholder-text-color"])
+    {
+        roles.placeholder_text = c;
     }
 }
 
@@ -649,8 +660,17 @@ mod tests {
             QGroupBox { background-color: #123456; border: 2px solid #556677; padding: 8px; }
             QGroupBox::title { color: #abcdef; }
             QTabBar::tab:selected { background-color: #456789; min-width: 90px; }
+            QTabBar::tab:top:last:previous-selected { background-color: #405060; }
+            QTabBar::tab:first:next-selected { background-color: #606060; }
+            QTabBar::tab:only-one { background-color: #616161; }
             QProgressBar { background-color: #112233; border: 2px solid #778899; min-height: 30px; }
             QProgressBar::chunk { background-color: #669944; }
+            QToolButton[popupMode="1"]::menu-button {
+                width: 17px;
+                border: 2px solid #334455;
+                border-top-right-radius: 7px;
+                background-color: #875643;
+            }
         "#)?;
         let mut registry = ThemeRegistry::default();
         registry.reload(Some(root.path()));
@@ -677,17 +697,33 @@ mod tests {
         let mut selected = 0;
         let output = context.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                crate::ui::widgets::settings_tab_bar(ui, &mut selected, &[(0, "General"), (1, "Java")], 300.0);
+                ui.push_id("second", |ui| {
+                    crate::ui::widgets::settings_tab_bar(ui, &mut selected, &[(0, "General"), (1, "Java")], 300.0);
+                });
+                selected = 1;
+                ui.push_id("last", |ui| {
+                    crate::ui::widgets::settings_tab_bar(ui, &mut selected, &[(0, "General"), (1, "Java")], 300.0);
+                });
+                ui.push_id("only", |ui| {
+                    crate::ui::widgets::settings_tab_bar(ui, &mut selected, &[(1, "Java")], 300.0);
+                });
+                crate::ui::widgets::menu_split_button(
+                    ui, "launch-mode", "Launch", egui::vec2(100.0, 30.0), true, false, |_| {},
+                );
                 crate::ui::widgets::settings_group_box(ui, "Memory", |ui| {
                     let progress = crate::ui::widgets::prism_progress_bar(ui, ctx, Some((1, 4)), 20.0, 12.0, false);
                     assert!(progress.rect.height() >= 30.0);
                 });
             });
         });
-        for color in ["#123456", "#456789", "#112233", "#669944"] {
+        for color in ["#123456", "#456789", "#405060", "#606060", "#616161", "#112233", "#669944"] {
             assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
                 egui::Shape::Rect(rect) if rect.fill == parse_qcolor(color).unwrap())), "Missing widget background {color}");
         }
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Rect(rect) if rect.fill == parse_qcolor("#875643").unwrap()
+                && rect.corner_radius.ne == 7 && (rect.rect.width() - 21.0).abs() < 0.01
+        )), "Missing the styled launch split-button menu segment");
         let tree = output.platform_output.accesskit_update.expect("AccessKit tree");
         assert!(tree.nodes.iter().any(|(_, node)| node.role() == egui::accesskit::Role::ProgressIndicator
             && node.numeric_value() == Some(25.0) && node.max_numeric_value() == Some(100.0)));

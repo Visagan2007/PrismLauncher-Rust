@@ -1,9 +1,21 @@
-use super::{Block, InlineSpan};
+use std::sync::Arc;
+
+use super::style::{Alignment, InlineStyle, alignment};
+use super::{Block, ImageDimensions, InlineSpan};
+
+// A block container can enclose several paragraphs. Its inline descendants
+// end at each paragraph boundary, but its own style and alignment persist.
+struct Container {
+    name: String,
+    style: InlineStyle,
+    alignment: Alignment,
+}
 
 pub fn parse(input: &str) -> Vec<Block> {
     let normalized = normalize_html_input(input);
     let mut blocks = Vec::new();
     let mut lines = normalized.lines().peekable();
+    let mut containers = Vec::<Container>::new();
 
     while let Some(&line) = lines.peek() {
         let trimmed = line.trim();
@@ -71,13 +83,6 @@ pub fn parse(input: &str) -> Vec<Block> {
             continue;
         }
 
-        // 3. Standalone Image Block
-        if let Some(img_block) = try_parse_image_line(trimmed) {
-            lines.next();
-            blocks.push(img_block);
-            continue;
-        }
-
         // 4. Fenced code blocks
         if trimmed.starts_with("```") {
             lines.next();
@@ -102,17 +107,17 @@ pub fn parse(input: &str) -> Vec<Block> {
             if code.starts_with("<code>") {
                 code = code.trim_start_matches("<code>").to_owned();
             }
-            let mut full_code = code;
-            full_code.push('\n');
-            for next_line in lines.by_ref() {
-                if next_line.contains("</pre>") {
-                    let before = next_line.split("</pre>").next().unwrap_or_default();
-                    let before = before.replace("</code>", "");
-                    full_code.push_str(&before);
+            let mut full_code = String::new();
+            let mut piece = code.as_str();
+            loop {
+                if let Some((before, _)) = piece.split_once("</pre>") {
+                    full_code.push_str(before.strip_suffix("</code>").unwrap_or(before));
                     break;
                 }
-                full_code.push_str(next_line);
+                full_code.push_str(piece);
                 full_code.push('\n');
+                let Some(next) = lines.next() else { break };
+                piece = next;
             }
             blocks.push(Block::Code {
                 language: None,
@@ -154,6 +159,7 @@ pub fn parse(input: &str) -> Vec<Block> {
                 lines.next();
                 blocks.push(Block::Heading {
                     level: hash_count as u8,
+                    alignment: Alignment::Left,
                     spans: parse_inline(rest),
                 });
                 continue;
@@ -161,11 +167,12 @@ pub fn parse(input: &str) -> Vec<Block> {
         }
 
         // 9. HTML headings: <h1>..<h6>
-        if let Some((level, content)) = parse_html_heading(trimmed) {
+        if let Some(level) = html_heading_level(trimmed) {
             lines.next();
             blocks.push(Block::Heading {
                 level,
-                spans: parse_inline(&content),
+                alignment: paragraph_alignment(trimmed, &containers),
+                spans: parse_in_context(trimmed, &mut containers),
             });
             continue;
         }
@@ -205,73 +212,167 @@ pub fn parse(input: &str) -> Vec<Block> {
             continue;
         }
 
-        // 12. HTML lists: <ul> or <ol>
-        if trimmed.starts_with("<ul>") || trimmed.starts_with("<ol>") {
-            let ordered = trimmed.starts_with("<ol>");
+        // List tags are separated during normalization, including compact
+        // provider HTML where the next image immediately follows </ul>.
+        if is_tag_start(trimmed, "ul") || is_tag_start(trimmed, "ol") {
+            let ordered = is_tag_start(trimmed, "ol");
             let close_tag = if ordered { "</ol>" } else { "</ul>" };
             lines.next();
             let mut items = Vec::new();
-            for next_line in lines.by_ref() {
-                let next_trim = next_line.trim();
-                if next_trim.contains(close_tag) {
+            let mut item = String::new();
+            for line in lines.by_ref() {
+                let line = line.trim();
+                if line.eq_ignore_ascii_case(close_tag) {
                     break;
                 }
-                if next_trim.starts_with("<li>") {
-                    let mut s = next_trim.trim_start_matches("<li>").to_owned();
-                    if let Some(pos) = s.find("</li>") {
-                        s.truncate(pos);
+                if is_tag_start(line, "li") && !item.is_empty() {
+                    items.push(parse_inline(&item));
+                    item.clear();
+                }
+                if !line.is_empty() && (!item.is_empty() || is_tag_start(line, "li")) {
+                    if !item.is_empty() {
+                        item.push(' ');
                     }
-                    items.push(parse_inline(&s));
+                    item.push_str(line);
                 }
             }
-            blocks.push(Block::List { ordered, items });
+            if !item.is_empty() {
+                items.push(parse_inline(&item));
+            }
+            if !items.is_empty() {
+                blocks.push(Block::List { ordered, items });
+            }
             continue;
         }
 
         // 13. General paragraph
         lines.next();
-        let centered = is_centered(trimmed);
-        let spans = parse_inline(trimmed);
-        if !spans.is_empty() {
-            blocks.push(Block::Paragraph { spans, centered });
+        let alignment = paragraph_alignment(trimmed, &containers);
+        let spans = parse_in_context(trimmed, &mut containers);
+        let mut content = spans.iter().filter(|span| !matches!(span,
+            InlineSpan::Text(text) | InlineSpan::Styled { text, .. } | InlineSpan::Link { text, .. } if text.trim().is_empty()
+        ));
+        if let (Some(InlineSpan::Image { url, alt, link_url, dimensions }), None) =
+            (content.next(), content.next())
+        {
+            blocks.push(Block::Image {
+                url: url.clone(), alt: alt.clone(), link_url: link_url.clone(), alignment, dimensions: *dimensions,
+            });
+        } else if !spans.is_empty() {
+            blocks.push(Block::Paragraph { spans, alignment });
         }
     }
 
     blocks
 }
 
-fn is_centered(s: &str) -> bool {
-    let lower = s.to_ascii_lowercase();
-    lower.contains("<center>")
-        || lower.contains("</center>")
-        || lower.contains("align=\"center\"")
-        || lower.contains("align='center'")
-        || lower.contains("align=center")
-        || lower.contains("text-align:center")
-        || lower.contains("text-align: center")
-        || lower.contains("text-align : center")
-        || lower.contains("margin-left:auto;margin-right:auto")
-        || lower.contains("margin-left: auto; margin-right: auto")
-        || lower.contains("margin-left:auto; margin-right:auto")
-        || lower.contains("margin: auto")
-        || lower.contains("margin:auto")
+fn paragraph_alignment(mut text: &str, containers: &[Container]) -> Alignment {
+    let mut placement = containers.last().map(|parent| parent.alignment);
+    while let Some(tag) = text.trim_start().strip_prefix('<') {
+        let Some(end) = tag_end(tag) else { break };
+        let name = tag_name(&tag[..end]).to_ascii_lowercase();
+        if name == "center" {
+            placement = Some(Alignment::Center);
+        } else if matches!(name.as_str(), "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "img") {
+            let tag = &tag[..end];
+            if let Some(align) = alignment(tag) {
+                placement = Some(align);
+            } else if let Some(style) = extract_html_attribute(tag, "style") {
+                let style: String = style.to_ascii_lowercase().chars().filter(|ch| !ch.is_whitespace()).collect();
+                let properties: Vec<_> = style.split(';').collect();
+                if properties.contains(&"margin:auto")
+                    || properties.contains(&"margin-left:auto") && properties.contains(&"margin-right:auto")
+                {
+                    placement = Some(Alignment::Center);
+                }
+            }
+        }
+        text = &tag[end + 1..];
+    }
+    placement.unwrap_or_default()
+}
+
+fn tag_name(tag: &str) -> &str {
+    tag.split_ascii_whitespace().next().unwrap_or_default().trim_end_matches('/')
+}
+
+fn tag_end(text: &str) -> Option<usize> {
+    let mut quote = None;
+    for (index, byte) in text.bytes().enumerate() {
+        match quote {
+            Some(ending) if byte == ending => quote = None,
+            Some(_) => {}
+            None if matches!(byte, b'\'' | b'"') => quote = Some(byte),
+            None if byte == b'>' => return Some(index),
+            None if byte == b'<' => return None,
+            None => {}
+        }
+    }
+    None
 }
 
 fn normalize_html_input(input: &str) -> String {
     let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
+    if !normalized.contains('<') { return normalized; }
     let mut out = String::with_capacity(normalized.len());
-    let mut in_tag = false;
-    for ch in normalized.chars() {
-        if ch == '<' {
-            in_tag = true;
-            out.push(ch);
-        } else if ch == '>' && in_tag {
-            in_tag = false;
-            out.push(ch);
-        } else if in_tag && ch == '\n' {
-            out.push(' ');
-        } else {
-            out.push(ch);
+    let mut remaining = normalized.as_str();
+    let mut in_pre = false;
+    while !remaining.is_empty() {
+        // Keep fenced Markdown code and inline literals out of HTML processing.
+        let starts_line = out.is_empty() || out.ends_with('\n');
+        if starts_line && remaining.trim_start_matches([' ', '\t']).starts_with("```") {
+            let first_line = remaining.find('\n').map_or(remaining.len(), |index| index + 1);
+            let mut end = first_line;
+            for line in remaining[first_line..].split_inclusive('\n') {
+                end += line.len();
+                if line.trim_start().starts_with("```") { break; }
+            }
+            out.push_str(&remaining[..end]);
+            remaining = &remaining[end..];
+            continue;
+        }
+        let offset = remaining.find(['<', '`', '\n']).unwrap_or(remaining.len());
+        out.push_str(&remaining[..offset]);
+        remaining = &remaining[offset..];
+        let Some(first) = remaining.as_bytes().first() else { break };
+        if *first == b'`' && let Some((_, length)) = parse_enclosed(remaining, "`", "`") {
+            out.push_str(&remaining[..length]);
+            remaining = &remaining[length..];
+            continue;
+        }
+        let Some(end) = remaining.strip_prefix('<').and_then(tag_end) else {
+            out.push(*first as char);
+            remaining = &remaining[1..];
+            continue;
+        };
+        let tag = &remaining[1..end + 1];
+        let name = tag_name(tag.trim_start_matches('/')).to_ascii_lowercase();
+        let closing = tag.starts_with('/');
+        let start = &remaining[..end + 2];
+        remaining = &remaining[end + 2..];
+        if name == "pre" {
+            in_pre = !closing;
+        }
+        if in_pre {
+            out.push_str(start);
+            continue;
+        }
+        let list = matches!(name.as_str(), "ul" | "ol");
+        if (list || name == "li" && !closing) && !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&start.replace('\n', " "));
+        if list {
+            out.push('\n');
+            continue;
+        }
+        // Provider descriptions often place sibling paragraphs on one line.
+        let next = remaining.trim_start_matches([' ', '\t']);
+        if closing && matches!(name.as_str(), "p" | "div" | "center" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+            && next.strip_prefix('<').and_then(|tag| tag_end(tag).map(|end| tag_name(&tag[..end])))
+                .is_some_and(|tag| matches!(tag.to_ascii_lowercase().as_str(), "p" | "div" | "center" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"))
+        {
+            out.push('\n');
         }
     }
     collapse_html_blocks(&out)
@@ -304,28 +405,17 @@ fn collapse_html_blocks(input: &str) -> String {
 
         // Check if this line opens an unclosed container tag that spans multiple lines
         let opens_a = find_tag_pos(&lower, "a").is_some() && !lower.contains("</a>");
-        let opens_p = (lower.starts_with("<p>")
-            || lower.starts_with("<p ")
-            || lower.starts_with("<p\t")
-            || lower.starts_with("<p\n")
-            || lower.starts_with("<p\r"))
-            && !lower.contains("</p>");
-        let opens_center = (lower.starts_with("<center>")
-            || lower.starts_with("<center ")
-            || lower.starts_with("<center\t")
-            || lower.starts_with("<center\n"))
-            && !lower.contains("</center>");
-
-        if opens_a || opens_p || opens_center {
+        let opens_container = [("p", "</p>"), ("center", "</center>"), ("div", "</div>")]
+            .into_iter()
+            .find(|&(name, closing)| is_tag_start(&lower, name) && !lower.contains(closing));
+        if opens_a || opens_container.is_some() {
             let mut combined = line.to_owned();
             lines.next();
 
-            let target_close = if opens_a {
-                "</a>"
-            } else if opens_p {
-                "</p>"
+            let (container, target_close) = if opens_a {
+                ("a", "</a>")
             } else {
-                "</center>"
+                opens_container.expect("unclosed HTML container")
             };
 
             while let Some(&next_l) = lines.peek() {
@@ -339,7 +429,9 @@ fn collapse_html_blocks(input: &str) -> String {
                     || next_trim.starts_with("- ")
                     || next_trim.starts_with("* ")
                     || next_trim.starts_with("<h")
-                    || (opens_p && (next_lower.starts_with("<p ") || next_lower.starts_with("<p>") || next_lower.starts_with("<p\n")))
+                    || is_tag_start(&next_lower, "ul") || is_tag_start(&next_lower, "ol")
+                    || (!opens_a && is_tag_start(&next_lower, "p"))
+                    || (container == "p" && is_tag_start(&next_lower, "div"))
                 {
                     break;
                 }
@@ -401,106 +493,6 @@ fn find_tag_pos(lower: &str, tag_name: &str) -> Option<usize> {
     None
 }
 
-fn is_pure_wrapper_or_empty(s: &str) -> bool {
-    strip_tags(s).trim().is_empty()
-}
-
-fn try_parse_image_line(line: &str) -> Option<Block> {
-    let trimmed = line.trim();
-    let centered = is_centered(trimmed);
-    let lower = trimmed.to_ascii_lowercase();
-
-    // 1. Check for <a ...><img ...></a>
-    if let Some(a_pos) = find_tag_pos(&lower, "a")
-        && let Some(open_a_end) = lower[a_pos..].find('>')
-        && let Some(close_a_offset) = lower[a_pos + open_a_end + 1..].find("</a>")
-    {
-        let close_a = a_pos + open_a_end + 1 + close_a_offset;
-        let a_tag = &trimmed[a_pos..close_a + 4];
-        let a_lower = &lower[a_pos..close_a + 4];
-        if a_lower.contains("<img") {
-            let href = extract_clean_url(extract_html_attribute(&a_tag[..open_a_end + 1], "href")?)?;
-            let img_snippet = &a_tag[open_a_end + 1..];
-            let img_lower = &a_lower[open_a_end + 1..];
-            let img_rel_pos = find_tag_pos(img_lower, "img")?;
-            let img_tag_snippet = &img_snippet[img_rel_pos..];
-            let img_end = img_tag_snippet.find('>')?;
-            let img_tag = &img_tag_snippet[..img_end + 1];
-            let src = extract_clean_url(extract_html_attribute(img_tag, "src")?)?;
-            let alt = extract_html_attribute(img_tag, "alt").unwrap_or_default();
-            let before = &trimmed[..a_pos];
-            let after = &trimmed[close_a + 4..];
-            if is_pure_wrapper_or_empty(before) && is_pure_wrapper_or_empty(after) {
-                return Some(Block::Image {
-                    url: src,
-                    alt,
-                    link_url: Some(href),
-                    centered,
-                });
-            }
-        }
-    }
-
-    // 2. Check for standalone <img ...>
-    if let Some(img_pos) = find_tag_pos(&lower, "img") {
-        let rest = &trimmed[img_pos..];
-        let end = rest.find('>')?;
-        let img_tag = &rest[..end + 1];
-        let src = extract_clean_url(extract_html_attribute(img_tag, "src")?)?;
-        let alt = extract_html_attribute(img_tag, "alt").unwrap_or_default();
-        let before = &trimmed[..img_pos];
-        let after = &trimmed[img_pos + end + 1..];
-        if is_pure_wrapper_or_empty(before) && is_pure_wrapper_or_empty(after) {
-            return Some(Block::Image {
-                url: src,
-                alt,
-                link_url: None,
-                centered,
-            });
-        }
-    }
-
-    // 3. Check for Markdown linked image: [![alt](img_url)](link_url)
-    if let Some(pos) = trimmed.find('[') {
-        let sub = &trimmed[pos..];
-        if sub.len() > 1
-            && sub[1..].trim_start().starts_with("![")
-            && let Some((InlineSpan::Image { alt, url, link_url }, len)) =
-                parse_md_linked_image(sub)
-        {
-            let before = &trimmed[..pos];
-            let after = &trimmed[pos + len..];
-            if is_pure_wrapper_or_empty(before) && is_pure_wrapper_or_empty(after) {
-                return Some(Block::Image {
-                    url,
-                    alt,
-                    link_url,
-                    centered,
-                });
-            }
-        }
-    }
-
-    // 4. Check for Markdown standalone image: ![alt](img_url)
-    if let Some(pos) = trimmed.find("![") {
-        let snippet = &trimmed[pos..];
-        if let Some((InlineSpan::Image { alt, url, link_url }, len)) = parse_md_image(snippet) {
-            let before = &trimmed[..pos];
-            let after = &trimmed[pos + len..];
-            if is_pure_wrapper_or_empty(before) && is_pure_wrapper_or_empty(after) {
-                return Some(Block::Image {
-                    url,
-                    alt,
-                    link_url,
-                    centered,
-                });
-            }
-        }
-    }
-
-    None
-}
-
 fn is_horizontal_rule(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
     if lower == "<hr>" || lower == "<hr/>" || lower == "<hr />" {
@@ -550,23 +542,12 @@ fn strip_list_prefix(s: &str) -> String {
     }
 }
 
-fn parse_html_heading(s: &str) -> Option<(u8, String)> {
-    let lower = s.to_ascii_lowercase();
-    for level in 1..=6 {
-        let open = format!("<h{level}");
-        let close = format!("</h{level}>");
-        if lower.starts_with(&open) {
-            let mut content = s.to_owned();
-            if let Some(pos) = content.find('>') {
-                content = content[pos + 1..].to_owned();
-            }
-            if let Some(pos) = content.find(&close) {
-                content.truncate(pos);
-            }
-            return Some((level, content));
-        }
-    }
-    None
+fn html_heading_level(line: &str) -> Option<u8> {
+    let tag = line.strip_prefix('<')?;
+    let name = tag_name(tag.get(..tag_end(tag)?)?);
+    let level = name.strip_prefix(['h', 'H'])?;
+    let [digit @ b'1'..=b'6'] = level.as_bytes() else { return None };
+    Some(*digit - b'0')
 }
 
 fn parse_iframe_video(snippet: &str) -> Option<(String, String)> {
@@ -586,35 +567,30 @@ fn parse_iframe_video(snippet: &str) -> Option<(String, String)> {
     Some((url, title))
 }
 
-fn extract_html_attribute(tag: &str, attr: &str) -> Option<String> {
-    let attr_lower = attr.to_ascii_lowercase();
-    let tag_lower = tag.to_ascii_lowercase();
-    let mut offset = 0;
-    while offset < tag.len() {
-        let pos = tag_lower[offset..].find(&attr_lower)?;
-        let abs_pos = offset + pos;
-        let after_offset = abs_pos + attr_lower.len();
-        let after_attr = &tag[after_offset..];
-        let is_start =
-            abs_pos == 0 || tag[..abs_pos].ends_with(|c: char| c.is_whitespace() || c == '<');
-        let trimmed_after = after_attr.trim_start();
-        if is_start && trimmed_after.starts_with('=') {
-            let after_eq = trimmed_after[1..].trim_start();
-            if let Some(quote) = after_eq.chars().next() {
-                if quote == '"' || quote == '\'' {
-                    let val = &after_eq[1..];
-                    if let Some(end) = val.find(quote) {
-                        return Some(val[..end].to_owned());
-                    }
-                } else if !quote.is_whitespace() && quote != '>' {
-                    let end = after_eq
-                        .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
-                        .unwrap_or(after_eq.len());
-                    return Some(after_eq[..end].to_owned());
-                }
+pub(super) fn extract_html_attribute(tag: &str, attr: &str) -> Option<String> {
+    let tag = tag.strip_prefix('<').unwrap_or(tag);
+    let mut rest = tag.get(tag_name(tag).len()..)?.trim_start();
+    while !rest.is_empty() && !rest.starts_with(['>', '/']) {
+        let name_end = rest.find(|ch: char| ch.is_whitespace() || matches!(ch, '=' | '>')).unwrap_or(rest.len());
+        let (name, after_name) = rest.split_at(name_end);
+        let after_name = after_name.trim_start();
+        if let Some(value) = after_name.strip_prefix('=') {
+            let value = value.trim_start();
+            let parsed = if let Some(quote @ ('\'' | '"')) = value.chars().next() {
+                let value = &value[quote.len_utf8()..];
+                let end = value.find(quote)?;
+                (&value[..end], &value[end + quote.len_utf8()..])
+            } else {
+                let end = value.find(|ch: char| ch.is_whitespace() || ch == '>').unwrap_or(value.len());
+                value.split_at(end)
+            };
+            if name.eq_ignore_ascii_case(attr) {
+                return Some(parsed.0.to_owned());
             }
+            rest = parsed.1.trim_start();
+        } else {
+            rest = after_name;
         }
-        offset = after_offset;
     }
     None
 }
@@ -701,7 +677,123 @@ fn parse_markdown_table(lines: &[&str]) -> Option<Block> {
 }
 
 pub fn parse_inline(input: &str) -> Vec<InlineSpan> {
-    let clean = preprocess_html(input);
+    parse_in_context(input, &mut Vec::new())
+}
+
+fn parse_in_context(input: &str, containers: &mut Vec<Container>) -> Vec<InlineSpan> {
+    if containers.is_empty() && !input.contains('<') {
+        return parse_markdown(input);
+    }
+
+    let mut spans = Vec::new();
+    let mut style = containers.last().map(|parent| parent.style.clone()).unwrap_or_default();
+    let mut link: Option<Arc<str>> = None;
+    let mut stack: Vec<(String, InlineStyle, Option<Arc<str>>)> = Vec::new();
+    let mut remaining = input;
+    while let Some(offset) = remaining.find(['<', '`']) {
+        let (before, token) = remaining.split_at(offset);
+        if token.starts_with('`') {
+            if let Some((code, length)) = parse_enclosed(token, "`", "`") {
+                push_text(&mut spans, before, &style, link.as_deref());
+                let mut code_style = style.clone();
+                code_style.code = true;
+                push_text(&mut spans, &code, &code_style, link.as_deref());
+                remaining = &token[length..];
+            } else {
+                push_text(&mut spans, &remaining[..offset + 1], &style, link.as_deref());
+                remaining = &token[1..];
+            }
+            continue;
+        }
+        if let Some(end) = token.strip_prefix("<!--").and_then(|s| s.find("-->")) {
+            push_text(&mut spans, before, &style, link.as_deref());
+            remaining = &token[end + 7..];
+            continue;
+        }
+
+        let Some(end) = tag_end(&token[1..]) else {
+            push_text(&mut spans, &remaining[..offset + 1], &style, link.as_deref());
+            remaining = &token[1..];
+            continue;
+        };
+        let tag = &token[1..end + 1];
+        let name = tag_name(tag.trim_start_matches('/')).to_ascii_lowercase();
+        let full_tag = &token[..end + 2];
+        push_text(&mut spans, before, &style, link.as_deref());
+        remaining = &token[end + 2..];
+
+        if name == "br" && !tag.starts_with('/') {
+            push_text(&mut spans, "\n", &style, link.as_deref());
+        } else if !matches!(name.as_str(), "p" | "div" | "span" | "font" | "center" | "a" | "img" | "li"
+            | "strong" | "b" | "em" | "i" | "u" | "s" | "strike" | "del" | "code" | "tt"
+            | "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+        {
+            push_text(&mut spans, full_tag, &style, link.as_deref());
+        } else if tag.starts_with('/') {
+            if matches!(name.as_str(), "center" | "div")
+                && let Some(index) = containers.iter().rposition(|parent| parent.name == name)
+            {
+                containers.truncate(index);
+                style = containers.last().map(|parent| parent.style.clone()).unwrap_or_default();
+            }
+            if let Some(index) = stack.iter().rposition(|(open, _, _)| *open == name) {
+                let (_, previous, previous_link) = stack.remove(index);
+                stack.truncate(index);
+                style = previous;
+                link = previous_link;
+            }
+        } else if name == "img" {
+            spans.extend(parse_html_image(tag, link.as_deref()));
+        } else if !tag.ends_with('/') && stack.len() < 64 {
+            stack.push((name.clone(), style.clone(), link.clone()));
+            style.apply_tag(&name, tag);
+            if matches!(name.as_str(), "center" | "div") && containers.len() < 64 {
+                containers.push(Container {
+                    alignment: paragraph_alignment(full_tag, containers),
+                    style: style.clone(),
+                    name: name.clone(),
+                });
+            }
+            if name == "a" {
+                link = extract_html_attribute(tag, "href")
+                    .and_then(|url| extract_clean_url(decode_html_entities(&url).into_owned()))
+                    .map(Arc::from);
+            }
+        }
+    }
+    push_text(&mut spans, remaining, &style, link.as_deref());
+    spans
+}
+
+fn push_text(spans: &mut Vec<InlineSpan>, input: &str, style: &InlineStyle, link: Option<&str>) {
+    if input.is_empty() { return; }
+    let content = if let Some(url) = link {
+        vec![InlineSpan::Link { text: decode_html_entities(input).into_owned(), url: url.to_owned() }]
+    } else if style.code {
+        vec![InlineSpan::Code(decode_html_entities(input).into_owned())]
+    } else {
+        parse_markdown(input)
+    };
+    for span in content {
+        if *style == InlineStyle::default() {
+            spans.push(span);
+            continue;
+        }
+        let mut styled = style.clone();
+        let (text, url) = match span {
+            InlineSpan::Text(text) => (text, None),
+            InlineSpan::Bold(text) => { styled.bold = true; (text, None) }
+            InlineSpan::Italic(text) => { styled.italic = true; (text, None) }
+            InlineSpan::BoldItalic(text) => { styled.bold = true; styled.italic = true; (text, None) }
+            InlineSpan::Code(text) => { styled.code = true; (text, None) }
+            InlineSpan::Link { text, url } => (text, Some(url)),
+            other => { spans.push(other); continue; }
+        };
+        spans.push(InlineSpan::Styled { text, url, style: Box::new(styled) });
+    }
+}
+
+fn parse_markdown(clean: &str) -> Vec<InlineSpan> {
     let mut spans = Vec::new();
     let chars: Vec<(usize, char)> = clean.char_indices().collect();
     let mut i = 0;
@@ -754,36 +846,7 @@ pub fn parse_inline(input: &str) -> Vec<InlineSpan> {
             continue;
         }
 
-        // 3. HTML <a> link: <a href="url">text</a>
-        if ch == '<'
-            && is_tag_start(sub, "a")
-            && let Some((span, len)) = parse_html_a_tag(sub)
-        {
-            flush_buf(&mut spans, &mut buf);
-            spans.push(span);
-            advance_bytes(&chars, &mut i, byte_idx + len);
-            continue;
-        }
-
-        // Dangling </a> closing tag (skip without outputting literal tag)
-        if ch == '<' && (sub.starts_with("</a>") || sub.starts_with("</A>") || sub.starts_with("</a >") || sub.starts_with("</A >")) {
-            let close_len = sub.find('>').map(|idx| idx + 1).unwrap_or(4);
-            advance_bytes(&chars, &mut i, byte_idx + close_len);
-            continue;
-        }
-
-        // 4. HTML <img>: <img src="url" alt="alt">
-        if ch == '<'
-            && is_tag_start(sub, "img")
-            && let Some((span, len)) = parse_html_img_tag(sub)
-        {
-            flush_buf(&mut spans, &mut buf);
-            spans.push(span);
-            advance_bytes(&chars, &mut i, byte_idx + len);
-            continue;
-        }
-
-        // 5. Bold + Italic: ***text***
+        // 3. Bold + Italic: ***text***
         if ch == '*'
             && sub.starts_with("***")
             && let Some((text, len)) = parse_enclosed(sub, "***", "***")
@@ -794,7 +857,7 @@ pub fn parse_inline(input: &str) -> Vec<InlineSpan> {
             continue;
         }
 
-        // 6. Bold: **text** or <strong>text</strong> or <b>text</b>
+        // 4. Bold: **text**
         if ch == '*'
             && sub.starts_with("**")
             && let Some((text, len)) = parse_enclosed(sub, "**", "**")
@@ -804,26 +867,7 @@ pub fn parse_inline(input: &str) -> Vec<InlineSpan> {
             advance_bytes(&chars, &mut i, byte_idx + len);
             continue;
         }
-        if ch == '<'
-            && (sub.starts_with("<strong>") || sub.starts_with("<strong ") || sub.starts_with("<strong\t"))
-            && let Some((text, len)) = parse_tag_enclosed(sub, "strong")
-        {
-            flush_buf(&mut spans, &mut buf);
-            push_bold_spans(&mut spans, &text);
-            advance_bytes(&chars, &mut i, byte_idx + len);
-            continue;
-        }
-        if ch == '<'
-            && (sub.starts_with("<b>") || sub.starts_with("<b ") || sub.starts_with("<b\t"))
-            && let Some((text, len)) = parse_tag_enclosed(sub, "b")
-        {
-            flush_buf(&mut spans, &mut buf);
-            push_bold_spans(&mut spans, &text);
-            advance_bytes(&chars, &mut i, byte_idx + len);
-            continue;
-        }
-
-        // 7. Italic: *text* or <em>text</em> or <i>text</i>
+        // 5. Italic: *text*
         if ch == '*'
             && !sub.starts_with("**")
             && let Some((text, len)) = parse_enclosed(sub, "*", "*")
@@ -833,26 +877,7 @@ pub fn parse_inline(input: &str) -> Vec<InlineSpan> {
             advance_bytes(&chars, &mut i, byte_idx + len);
             continue;
         }
-        if ch == '<'
-            && (sub.starts_with("<em>") || sub.starts_with("<em ") || sub.starts_with("<em\t"))
-            && let Some((text, len)) = parse_tag_enclosed(sub, "em")
-        {
-            flush_buf(&mut spans, &mut buf);
-            push_italic_spans(&mut spans, &text);
-            advance_bytes(&chars, &mut i, byte_idx + len);
-            continue;
-        }
-        if ch == '<'
-            && (sub.starts_with("<i>") || sub.starts_with("<i ") || sub.starts_with("<i\t"))
-            && let Some((text, len)) = parse_tag_enclosed(sub, "i")
-        {
-            flush_buf(&mut spans, &mut buf);
-            push_italic_spans(&mut spans, &text);
-            advance_bytes(&chars, &mut i, byte_idx + len);
-            continue;
-        }
-
-        // 8. Inline Code: `text` or <code>text</code>
+        // 6. Inline code
         if ch == '`'
             && let Some((text, len)) = parse_enclosed(sub, "`", "`")
         {
@@ -861,16 +886,6 @@ pub fn parse_inline(input: &str) -> Vec<InlineSpan> {
             advance_bytes(&chars, &mut i, byte_idx + len);
             continue;
         }
-        if ch == '<'
-            && sub.starts_with("<code>")
-            && let Some((text, len)) = parse_enclosed(sub, "<code>", "</code>")
-        {
-            flush_buf(&mut spans, &mut buf);
-            spans.push(InlineSpan::Code(decode_html_entities(&text).into_owned()));
-            advance_bytes(&chars, &mut i, byte_idx + len);
-            continue;
-        }
-
         buf.push(ch);
         i += 1;
     }
@@ -921,33 +936,12 @@ fn parse_enclosed(s: &str, open: &str, close: &str) -> Option<(String, usize)> {
     Some((content.to_owned(), total_len))
 }
 
-fn parse_tag_enclosed(s: &str, tag_name: &str) -> Option<(String, usize)> {
-    let lower = s.to_ascii_lowercase();
-    let open_prefix = format!("<{tag_name}");
-    if !lower.starts_with(&open_prefix) {
-        return None;
-    }
-    let after_prefix = &lower[open_prefix.len()..];
-    if !after_prefix.starts_with('>') && !after_prefix.starts_with(' ') && !after_prefix.starts_with('\t') {
-        return None;
-    }
-    let open_end = s.find('>')?;
-    let close_tag = format!("</{tag_name}>");
-    let close_pos = lower.find(&close_tag)?;
-    if close_pos < open_end {
-        return None;
-    }
-    let content = &s[open_end + 1..close_pos];
-    let total_len = close_pos + close_tag.len();
-    Some((content.to_owned(), total_len))
-}
-
 fn push_bold_spans(spans: &mut Vec<InlineSpan>, text: &str) {
     if !text.contains('<') && !text.contains('*') && !text.contains('[') {
         spans.push(InlineSpan::Bold(decode_html_entities(text).into_owned()));
         return;
     }
-    let inner = parse_inline(text);
+    let inner = parse_markdown(text);
     for span in inner {
         match span {
             InlineSpan::Text(t) => spans.push(InlineSpan::Bold(t)),
@@ -956,7 +950,7 @@ fn push_bold_spans(spans: &mut Vec<InlineSpan>, text: &str) {
             InlineSpan::BoldItalic(t) => spans.push(InlineSpan::BoldItalic(t)),
             InlineSpan::Code(c) => spans.push(InlineSpan::Code(c)),
             InlineSpan::Link { text, url } => spans.push(InlineSpan::Link { text, url }),
-            InlineSpan::Image { alt, url, link_url } => spans.push(InlineSpan::Image { alt, url, link_url }),
+            other => spans.push(other),
         }
     }
 }
@@ -966,7 +960,7 @@ fn push_italic_spans(spans: &mut Vec<InlineSpan>, text: &str) {
         spans.push(InlineSpan::Italic(decode_html_entities(text).into_owned()));
         return;
     }
-    let inner = parse_inline(text);
+    let inner = parse_markdown(text);
     for span in inner {
         match span {
             InlineSpan::Text(t) => spans.push(InlineSpan::Italic(t)),
@@ -975,7 +969,7 @@ fn push_italic_spans(spans: &mut Vec<InlineSpan>, text: &str) {
             InlineSpan::BoldItalic(t) => spans.push(InlineSpan::BoldItalic(t)),
             InlineSpan::Code(c) => spans.push(InlineSpan::Code(c)),
             InlineSpan::Link { text, url } => spans.push(InlineSpan::Link { text, url }),
-            InlineSpan::Image { alt, url, link_url } => spans.push(InlineSpan::Image { alt, url, link_url }),
+            other => spans.push(other),
         }
     }
 }
@@ -1023,6 +1017,7 @@ fn parse_md_linked_image(s: &str) -> Option<(InlineSpan, usize)> {
             alt,
             url: img_url,
             link_url: Some(link_url),
+            dimensions: ImageDimensions::default(),
         },
         bytes_consumed,
     ))
@@ -1074,169 +1069,29 @@ fn parse_md_image(s: &str) -> Option<(InlineSpan, usize)> {
             alt: decode_html_entities(alt).into_owned(),
             url: clean_url,
             link_url: None,
+            dimensions: ImageDimensions::default(),
         },
         total_len,
     ))
 }
 
-fn parse_html_a_tag(s: &str) -> Option<(InlineSpan, usize)> {
-    if !is_tag_start(s, "a") {
-        return None;
-    }
-    let lower = s.to_ascii_lowercase();
-    let open_end = s.find('>')?;
-    let open_tag = &s[..open_end + 1];
-    let href = extract_clean_url(extract_html_attribute(open_tag, "href")?)?;
-    let close_tag = "</a>";
-    let body_start = open_end + 1;
-    let body_end = body_start + lower[body_start..].find(close_tag)?;
-    let body = &s[body_start..body_end];
-    let total_len = body_end + close_tag.len();
-
-    // Check if body is an <img>
-    let body_lower = &lower[body_start..body_end];
-    if let Some(img_pos) = find_tag_pos(body_lower, "img") {
-        let img_snippet = &body[img_pos..];
-        if let Some(img_end) = img_snippet.find('>') {
-            let img_tag = &img_snippet[..img_end + 1];
-            let src = extract_clean_url(extract_html_attribute(img_tag, "src").unwrap_or_default())
-                .unwrap_or_default();
-            let alt = extract_html_attribute(img_tag, "alt").unwrap_or_default();
-            if !src.is_empty() {
-                return Some((
-                    InlineSpan::Image {
-                        alt,
-                        url: src,
-                        link_url: Some(href),
-                    },
-                    total_len,
-                ));
-            }
-        }
-    }
-
-    let clean_text = strip_tags(body);
-    let display_text = if !clean_text.trim().is_empty() {
-        clean_text.trim().to_owned()
-    } else {
-        href.clone()
+fn parse_html_image(tag: &str, link: Option<&str>) -> Option<InlineSpan> {
+    let url = extract_clean_url(decode_html_entities(&extract_html_attribute(tag, "src")?).into_owned())?;
+    let alt = extract_html_attribute(tag, "alt")
+        .map(|text| decode_html_entities(&text).into_owned())
+        .unwrap_or_default();
+    let dimension = |name| {
+        let value = extract_html_attribute(tag, name)?;
+        let value = value.trim();
+        let value = value.strip_suffix("px").unwrap_or(value).trim().parse::<f32>().ok()?;
+        (value.is_finite() && value > 0.0).then(|| value.min(super::MAX_RASTER_INPUT_SIDE as f32))
     };
-
-    Some((
-        InlineSpan::Link {
-            text: decode_html_entities(&display_text).into_owned(),
-            url: href,
-        },
-        total_len,
-    ))
-}
-
-fn parse_html_img_tag(s: &str) -> Option<(InlineSpan, usize)> {
-    if !is_tag_start(s, "img") {
-        return None;
-    }
-    let end = s.find('>')?;
-    let tag = &s[..end + 1];
-    let src = extract_clean_url(extract_html_attribute(tag, "src")?)?;
-    let alt = extract_html_attribute(tag, "alt").unwrap_or_default();
-    Some((
-        InlineSpan::Image {
-            alt,
-            url: src,
-            link_url: None,
-        },
-        end + 1,
-    ))
-}
-
-fn preprocess_html(input: &str) -> String {
-    let mut out = input.to_owned();
-    out = out.replace("<br>", "\n")
-        .replace("<br/>", "\n")
-        .replace("<br />", "\n");
-
-    // Remove comments <!-- ... -->
-    while let Some(start) = out.find("<!--") {
-        if let Some(end) = out[start..].find("-->") {
-            out.replace_range(start..start + end + 3, "");
-        } else {
-            break;
-        }
-    }
-
-    // Strip wrappers and formatting tags
-    for tag in ["p", "span", "div", "font", "center"] {
-        out = strip_html_tag_family(&out, tag);
-    }
-
-    out
-}
-
-fn strip_html_tag_family(s: &str, tag_name: &str) -> String {
-    if !s.contains('<') {
-        return s.to_owned();
-    }
-    let mut out = String::with_capacity(s.len());
-    let lower = s.to_ascii_lowercase();
-    let mut offset = 0;
-    let open_prefix = format!("<{tag_name}");
-    let close_tag = format!("</{tag_name}>");
-    let close_tag_spaced = format!("</{tag_name} >");
-
-    while offset < s.len() {
-        let rest_lower = &lower[offset..];
-        let open_pos = rest_lower.find(&open_prefix);
-        let close_pos = rest_lower.find(&close_tag);
-        let close_sp_pos = rest_lower.find(&close_tag_spaced);
-
-        let mut earliest: Option<(usize, usize)> = None;
-        if let Some(pos) = open_pos {
-            let after = &s[offset + pos + open_prefix.len()..];
-            if (after.starts_with('>')
-                || after.starts_with(' ')
-                || after.starts_with('/')
-                || after.starts_with('\t')
-                || after.starts_with('\n'))
-                && let Some(end) = after.find('>')
-            {
-                let tag_len = open_prefix.len() + end + 1;
-                earliest = Some((pos, tag_len));
-            }
-        }
-        if let Some(pos) = close_pos
-            && (earliest.is_none() || pos < earliest.unwrap().0)
-        {
-            earliest = Some((pos, close_tag.len()));
-        }
-        if let Some(pos) = close_sp_pos
-            && (earliest.is_none() || pos < earliest.unwrap().0)
-        {
-            earliest = Some((pos, close_tag_spaced.len()));
-        }
-
-        if let Some((pos, len)) = earliest {
-            out.push_str(&s[offset..offset + pos]);
-            offset += pos + len;
-        } else {
-            out.push_str(&s[offset..]);
-            break;
-        }
-    }
-    out
-}
-
-fn strip_tags(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut in_tag = false;
-    for c in s.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(c),
-            _ => {}
-        }
-    }
-    out
+    Some(InlineSpan::Image {
+        url,
+        alt,
+        link_url: link.map(str::to_owned),
+        dimensions: ImageDimensions { width: dimension("width"), height: dimension("height") },
+    })
 }
 
 pub fn decode_html_entities(s: &str) -> std::borrow::Cow<'_, str> {

@@ -1,4 +1,6 @@
-use super::{Instance, Store, ini, is_directory, is_file, is_instance_id};
+use super::{Instance, Store, ini, is_directory, is_instance_id};
+#[cfg(windows)]
+use super::is_file;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -480,6 +482,11 @@ mod elevation {
             Ok(())
         })())
     }
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+pub(super) fn clone_file(_source: &Path, _destination: &Path) -> Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
 }
 
 #[cfg(target_os = "linux")]

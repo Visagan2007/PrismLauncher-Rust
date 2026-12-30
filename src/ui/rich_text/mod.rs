@@ -1,9 +1,10 @@
 mod parser;
 mod renderer;
+mod style;
 #[cfg(test)]
 mod tests;
 
-pub use renderer::render;
+pub use renderer::{render, render_pack_description, render_project_description};
 
 use std::io::Cursor;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,6 +23,12 @@ const MAX_RASTER_INPUT_SIDE: u32 = 16_384;
 const MAX_RASTER_DECODE_BYTES: u64 = 128 * 1024 * 1024;
 const FAILED_IMAGE_RETRY: Duration = Duration::from_secs(30);
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ImageDimensions {
+    width: Option<f32>,
+    height: Option<f32>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum InlineSpan {
     Text(String),
@@ -30,14 +37,21 @@ pub enum InlineSpan {
     BoldItalic(String),
     Code(String),
     Link { text: String, url: String },
-    Image { alt: String, url: String, link_url: Option<String> },
+    Styled { text: String, url: Option<String>, style: Box<style::InlineStyle> },
+    Image { alt: String, url: String, link_url: Option<String>, dimensions: ImageDimensions },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Block {
-    Heading { level: u8, spans: Vec<InlineSpan> },
-    Paragraph { spans: Vec<InlineSpan>, centered: bool },
-    Image { url: String, alt: String, link_url: Option<String>, centered: bool },
+    Heading { level: u8, spans: Vec<InlineSpan>, alignment: style::Alignment },
+    Paragraph { spans: Vec<InlineSpan>, alignment: style::Alignment },
+    Image {
+        url: String,
+        alt: String,
+        link_url: Option<String>,
+        alignment: style::Alignment,
+        dimensions: ImageDimensions,
+    },
     Quote { lines: Vec<Vec<InlineSpan>> },
     List { ordered: bool, items: Vec<Vec<InlineSpan>> },
     Table { headers: Vec<Vec<InlineSpan>>, rows: Vec<Vec<Vec<InlineSpan>>> },

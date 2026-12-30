@@ -187,7 +187,7 @@ impl FtbBrowser {
                     {
                         ui.strong(&pack.name);
                         ui.separator();
-                        super::rich_text::render(ui, &pack.description);
+                        super::rich_text::render_project_description(ui, &pack.description);
                     }
                 },
             );

@@ -274,7 +274,7 @@ impl AtlBrowser {
                             {
                                 ui.strong(&pack.name);
                                 ui.separator();
-                                super::rich_text::render(ui, &pack.description);
+                                super::rich_text::render_pack_description(ui, &pack.description);
                             }
                         },
                     );

@@ -99,7 +99,7 @@ fn with_shortcut_extension(path: PathBuf) -> PathBuf {
 pub(super) fn save_icon(root: &Path, icons_folder: &Path, key: &str) -> Result<Option<PathBuf>> {
     let (extension, format) = if cfg!(windows) {
         ("ico", image::ImageFormat::Ico)
-    } else if cfg!(any(target_os = "linux", target_os = "macos")) {
+    } else if cfg!(unix) {
         ("png", image::ImageFormat::Png)
     } else {
         return Ok(None);

@@ -1,4 +1,5 @@
 use super::custom::parse_qcolor;
+use super::{PaletteRoles, darker_rgb, rainbow};
 use eframe::egui::{self, Color32, CornerRadius, Stroke};
 use std::{
     collections::BTreeMap,
@@ -6,7 +7,7 @@ use std::{
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(in crate::ui) struct WidgetState(u16);
+pub(in crate::ui) struct WidgetState(u32);
 
 impl WidgetState {
     pub const HOVER: Self = Self(1);
@@ -17,6 +18,16 @@ impl WidgetState {
     pub const FOCUS: Self = Self(32);
     pub const OPEN: Self = Self(64);
     pub const INACTIVE_WINDOW: Self = Self(128);
+    pub const HORIZONTAL: Self = Self(1 << 8);
+    pub const VERTICAL: Self = Self(1 << 9);
+    pub const FIRST: Self = Self(1 << 10);
+    pub const MIDDLE: Self = Self(1 << 11);
+    pub const LAST: Self = Self(1 << 12);
+    pub const ONLY_ONE: Self = Self(1 << 13);
+    pub const PREVIOUS_SELECTED: Self = Self(1 << 14);
+    pub const NEXT_SELECTED: Self = Self(1 << 15);
+    pub const TOP: Self = Self(1 << 16);
+    pub const MENU_BUTTON_POPUP: Self = Self(1 << 17);
 
     pub fn with(self, state: Self, present: bool) -> Self {
         if present {
@@ -32,16 +43,66 @@ pub(in crate::ui) struct WidgetStyle {
     pub background: Option<Color32>,
     gradient: Option<Gradient>,
     pub foreground: Option<Color32>,
+    font_size: Option<f32>,
+    font_family: Option<std::sync::Arc<str>>,
+    bold: Option<bool>,
     pub border_color: Option<Color32>,
     pub border_width: Option<f32>,
-    pub radius: Option<u8>,
+    pub radius: Option<CornerRadius>,
     pub padding: Option<egui::Vec2>,
+    padding_sides: [Option<f32>; 4],
+    pub tab_margin: [Option<f32>; 4],
+    edge_border_widths: [Option<f32>; 4],
+    edge_border_colors: [Option<Color32>; 4],
     pub minimum: Option<egui::Vec2>,
     pub spacing: Option<f32>,
     pub image: Option<PathBuf>,
+    pub offset: egui::Vec2,
 }
 
 impl WidgetStyle {
+    pub fn font(&self, ui: &egui::Ui, mut fallback: egui::FontId) -> egui::FontId {
+        if let Some(size) = self.font_size {
+            fallback.size = size;
+        }
+        if let Some(family) = self.font_family.as_deref().and_then(|names| super::font_family(ui, names)) {
+            fallback.family = family;
+        }
+        if self.bold == Some(true) && fallback.family == egui::FontFamily::Proportional {
+            return crate::ui::widgets::ui_bold_font(ui, fallback.size);
+        }
+        fallback
+    }
+
+    pub fn has_font(&self) -> bool {
+        self.font_size.is_some() || self.font_family.is_some() || self.bold.is_some()
+    }
+
+    pub fn has_border(&self) -> bool {
+        self.border_width.is_some()
+            || self.border_color.is_some()
+            || self.edge_border_widths.iter().any(Option::is_some)
+            || self.edge_border_colors.iter().any(Option::is_some)
+    }
+
+    pub fn side_stroke(&self, side: usize, fallback: Stroke) -> Stroke {
+        let fallback = self.stroke(fallback);
+        Stroke::new(
+            self.edge_border_widths[side].unwrap_or(fallback.width),
+            self.edge_border_colors[side].unwrap_or(fallback.color),
+        )
+    }
+
+    pub fn padding_sides(&self, fallback: egui::Vec2) -> [f32; 4] {
+        let [top, right, bottom, left] = self.padding_sides;
+        [
+            top.unwrap_or(fallback.y),
+            right.unwrap_or(fallback.x),
+            bottom.unwrap_or(fallback.y),
+            left.unwrap_or(fallback.x),
+        ]
+    }
+
     pub fn has_gradient(&self) -> bool {
         self.gradient.is_some()
     }
@@ -78,7 +139,7 @@ impl WidgetStyle {
         }
         visuals.bg_stroke = self.stroke(visuals.bg_stroke);
         if let Some(radius) = self.radius {
-            visuals.corner_radius = CornerRadius::same(radius);
+            visuals.corner_radius = radius;
         }
     }
 }
@@ -404,25 +465,27 @@ impl Gradient {
 #[derive(Clone, Debug)]
 struct SimpleSelector {
     class: String,
+    exact_class: Option<String>,
     object_name: Option<String>,
     property_name: Option<String>,
     subcontrol: Option<String>,
     required: WidgetState,
     forbidden: WidgetState,
-    specificity: u16,
+    specificity: u32,
 }
 
 impl SimpleSelector {
     fn parse(value: &str) -> Option<Self> {
         let value = value.trim();
-        let end = value.find(['#', ':', '[']).unwrap_or(value.len());
+        let end = value.find(['#', ':', '[', '.']).unwrap_or(value.len());
         let class = value[..end].trim().to_ascii_lowercase();
         if class.contains(char::is_whitespace) || class.contains(['>', '+', '~', '.']) {
             return None;
         }
         let mut selector = Self {
-            specificity: u16::from(!class.is_empty() && class != "*"),
+            specificity: u32::from(!class.is_empty() && class != "*"),
             class,
+            exact_class: None,
             object_name: None,
             property_name: None,
             subcontrol: None,
@@ -436,14 +499,23 @@ impl SimpleSelector {
                 selector.subcontrol = Some(after[..end].trim().to_ascii_lowercase());
                 selector.specificity = selector.specificity.saturating_add(1);
                 rest = &after[end..];
+            } else if let Some(after) = rest.strip_prefix('.') {
+                let end = after.find([':', '[', '#', '.']).unwrap_or(after.len());
+                let name = &after[..end];
+                if name.is_empty() || selector.exact_class.is_some() {
+                    return None;
+                }
+                selector.exact_class = Some(name.to_owned());
+                selector.specificity = selector.specificity.saturating_add(1 << 10);
+                rest = &after[end..];
             } else if let Some(after) = rest.strip_prefix('#') {
-                let end = after.find([':', '[']).unwrap_or(after.len());
+                let end = after.find([':', '[', '.']).unwrap_or(after.len());
                 let name = after[..end].trim();
                 if name.contains(char::is_whitespace) || name.is_empty() {
                     return None;
                 }
                 selector.object_name = Some(name.to_owned());
-                selector.specificity = selector.specificity.saturating_add(100);
+                selector.specificity = selector.specificity.saturating_add(1 << 20);
                 rest = &after[end..];
             } else if let Some(after) = rest.strip_prefix(':') {
                 let end = after.find([':', '#', '[']).unwrap_or(after.len());
@@ -464,6 +536,15 @@ impl SimpleSelector {
                     "closed" => (WidgetState::OPEN, true),
                     "inactive" => (WidgetState::INACTIVE_WINDOW, false),
                     "active" => (WidgetState::INACTIVE_WINDOW, true),
+                    "horizontal" => (WidgetState::HORIZONTAL, false),
+                    "vertical" => (WidgetState::VERTICAL, false),
+                    "first" => (WidgetState::FIRST, false),
+                    "middle" => (WidgetState::MIDDLE, false),
+                    "last" => (WidgetState::LAST, false),
+                    "only-one" => (WidgetState::ONLY_ONE, false),
+                    "previous-selected" => (WidgetState::PREVIOUS_SELECTED, false),
+                    "next-selected" => (WidgetState::NEXT_SELECTED, false),
+                    "top" => (WidgetState::TOP, false),
                     _ => return None,
                 };
                 if negate ^ inverse {
@@ -471,18 +552,33 @@ impl SimpleSelector {
                 } else {
                     selector.required.0 |= state.0;
                 }
-                selector.specificity = selector.specificity.saturating_add(10);
+                selector.specificity = selector.specificity.saturating_add(1 << 10);
                 rest = &after[end..];
             } else if let Some(after) = rest.strip_prefix('[') {
                 let (property, remaining) = after.split_once(']')?;
                 let (name, value) = property.split_once('=')?;
                 let value = value.trim().trim_matches(['\'', '"']);
+                if matches!(name.trim(), "class" | "class~") {
+                    if value.is_empty() || selector.exact_class.is_some() {
+                        return None;
+                    }
+                    selector.exact_class = Some(value.to_owned());
+                    selector.specificity = selector.specificity.saturating_add(1 << 10);
+                    rest = remaining;
+                    continue;
+                }
                 if name.trim() == "objectName" {
                     if value.is_empty() {
                         return None;
                     }
                     selector.property_name = Some(value.to_owned());
-                    selector.specificity = selector.specificity.saturating_add(10);
+                    selector.specificity = selector.specificity.saturating_add(1 << 10);
+                    rest = remaining;
+                    continue;
+                }
+                if name.trim() == "popupMode" && matches!(value, "1" | "MenuButtonPopup") {
+                    selector.required.0 |= WidgetState::MENU_BUTTON_POPUP.0;
+                    selector.specificity = selector.specificity.saturating_add(1 << 10);
                     rest = remaining;
                     continue;
                 }
@@ -506,7 +602,7 @@ impl SimpleSelector {
                 } else {
                     selector.forbidden.0 |= state.0;
                 }
-                selector.specificity = selector.specificity.saturating_add(10);
+                selector.specificity = selector.specificity.saturating_add(1 << 10);
                 rest = remaining;
             } else {
                 return None;
@@ -527,6 +623,7 @@ impl SimpleSelector {
             || classes
                 .iter()
                 .any(|class| class.eq_ignore_ascii_case(&self.class)))
+            && self.exact_class.as_deref().is_none_or(|class| classes.last().copied() == Some(class))
             && self.subcontrol.as_deref() == subcontrol
             && self
                 .object_name
@@ -551,7 +648,7 @@ struct Selector {
     target: SimpleSelector,
     // Each flag marks a direct-child relation from this ancestor to the next part.
     ancestors: Vec<(SimpleSelector, bool)>,
-    specificity: u16,
+    specificity: u32,
 }
 
 impl Selector {
@@ -630,6 +727,7 @@ impl Selector {
 pub(in crate::ui) struct StyleSheet {
     rules: Vec<(Selector, Vec<(String, String)>)>,
     root: PathBuf,
+    palette: Option<(PaletteRoles, PaletteRoles)>,
     cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<StyleKey, WidgetStyle>>>,
 }
 
@@ -639,7 +737,7 @@ struct StyleKey {
     ancestors: Vec<WidgetAncestor>,
     subcontrol: Option<String>,
     name: Option<String>,
-    state: u16,
+    state: u32,
 }
 
 fn split_css(value: &str, delimiter: char) -> Vec<&str> {
@@ -678,28 +776,152 @@ fn split_css(value: &str, delimiter: char) -> Vec<&str> {
     parts
 }
 
-fn length(value: &str) -> Option<f32> {
+fn px_length(value: &str, minimum: f32) -> Option<f32> {
     let value = value.trim();
     let value = value
         .strip_suffix("px")
         .unwrap_or(value)
         .parse::<f32>()
         .ok()?;
-    (value.is_finite() && (0.0..=512.0).contains(&value)).then_some(value)
+    (value.is_finite() && (minimum..=512.0).contains(&value)).then_some(value)
 }
 
-fn padding(value: &str) -> Option<egui::Vec2> {
+fn length(value: &str) -> Option<f32> {
+    px_length(value, 0.0)
+}
+
+fn sides<T: Copy>(value: &str, parse: impl Fn(&str) -> Option<T>) -> Option<[T; 4]> {
     let values: Vec<_> = value
         .split_whitespace()
-        .map(length)
+        .map(parse)
         .collect::<Option<_>>()?;
     Some(match values.as_slice() {
-        [all] => egui::vec2(*all, *all),
-        [vertical, horizontal] => egui::vec2(*horizontal, *vertical),
-        [top, horizontal, bottom] => egui::vec2(*horizontal, (top + bottom) * 0.5),
-        [top, right, bottom, left] => egui::vec2((left + right) * 0.5, (top + bottom) * 0.5),
+        [all] => [*all; 4],
+        [vertical, horizontal] => [*vertical, *horizontal, *vertical, *horizontal],
+        [top, horizontal, bottom] => [*top, *horizontal, *bottom, *horizontal],
+        [top, right, bottom, left] => [*top, *right, *bottom, *left],
         _ => return None,
     })
+}
+
+const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
+const CORNERS: [&str; 4] = ["top-left", "top-right", "bottom-right", "bottom-left"];
+
+fn font_weight(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "bold" => Some(true),
+        "normal" => Some(false),
+        number => number.parse::<u16>().ok().filter(|n| *n <= 1000).map(|n| n >= 600),
+    }
+}
+
+// Expand the shorthand in declaration order so a later rule can override just
+// one field, including on Qt subcontrols such as QTabBar::tab.
+fn font_declarations(properties: &mut BTreeMap<String, String>, value: &str) {
+    let mut weight = "normal";
+    let mut rest = value.trim();
+    while !rest.is_empty() {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let token = &rest[..end];
+        rest = rest[end..].trim_start();
+        if super::font_size(token).is_some() {
+            properties.insert("font-size".into(), token.into());
+            properties.insert("font-weight".into(), weight.into());
+            if !rest.is_empty() {
+                properties.insert("font-family".into(), rest.into());
+            }
+            return;
+        }
+        if font_weight(token).is_some() {
+            weight = token;
+        }
+    }
+}
+
+fn border_declarations(properties: &mut BTreeMap<String, String>, key: &str, value: &str) {
+    let side = key.strip_prefix("border-").filter(|side| SIDES.contains(side));
+    if key != "border" && side.is_none() {
+        return;
+    }
+    let mut width = None;
+    let mut color = None;
+    for token in split_css(value, ' ').into_iter().map(str::trim) {
+        if let Some(number) = length(token) {
+            width = Some(number);
+        } else if token.eq_ignore_ascii_case("none") || token.eq_ignore_ascii_case("hidden") {
+            width = Some(0.0);
+        } else if parse_qcolor(token).is_some() {
+            color = Some(token);
+        }
+    }
+    if let Some(side) = side {
+        if let Some(width) = width {
+            properties.insert(format!("border-{side}-width"), width.to_string());
+        }
+        if let Some(color) = color {
+            properties.insert(format!("border-{side}-color"), color.to_owned());
+        }
+    } else {
+        if let Some(width) = width {
+            properties.insert("border-width".to_owned(), width.to_string());
+        }
+        if let Some(color) = color {
+            properties.insert("border-color".to_owned(), color.to_owned());
+        }
+        for side in SIDES {
+            // A shorthand at the same or higher precedence supersedes the
+            // earlier per-side declarations of the fields it supplies.
+            if width.is_some() {
+                properties.remove(&format!("border-{side}-width"));
+            }
+            if color.is_some() {
+                properties.remove(&format!("border-{side}-color"));
+            }
+        }
+    }
+}
+
+fn palette_color(palette: &PaletteRoles, name: &str) -> Option<Color32> {
+    Some(match name.trim().to_ascii_lowercase().as_str() {
+        "window" => palette.window,
+        "window-text" => palette.window_text,
+        "base" => palette.base,
+        "alternate-base" => palette.alternate_base,
+        "tooltip-base" => palette.tooltip_base,
+        "tooltip-text" => palette.tooltip_text,
+        "text" => palette.text,
+        "button" => palette.button,
+        "button-text" => palette.button_text,
+        "bright-text" => palette.bright_text,
+        "link" => palette.link,
+        "highlight" => palette.highlight,
+        "highlighted-text" => palette.highlighted_text,
+        "placeholder-text" => palette.placeholder_text,
+        "dark" => darker_rgb(palette.button, 200),
+        "mid" => rainbow::mix(palette.button, darker_rgb(palette.button, 200), 0.5),
+        _ => return None,
+    })
+}
+
+fn resolve_palette(value: &str, palette: &PaletteRoles) -> String {
+    let mut output = String::with_capacity(value.len());
+    let mut rest = value;
+    // A gradient or border declaration can contain several palette references.
+    while let Some((prefix, role)) = rest.split_once("palette(") {
+        let Some((name, suffix)) = role.split_once(')') else { break };
+        output.push_str(prefix);
+        if let Some(color) = palette_color(palette, name) {
+            let [r, g, b, a] = color.to_srgba_unmultiplied();
+            output.push_str(&format!("#{a:02x}{r:02x}{g:02x}{b:02x}"));
+        } else {
+            output.push_str("palette(");
+            output.push_str(name);
+            output.push(')');
+        }
+        rest = suffix;
+    }
+    output.push_str(rest);
+    output
 }
 
 impl StyleSheet {
@@ -729,8 +951,14 @@ impl StyleSheet {
         Self {
             rules,
             root: root.to_owned(),
+            palette: None,
             cache: Default::default(),
         }
+    }
+
+    pub(super) fn with_palette(mut self, active: &PaletteRoles, disabled: PaletteRoles) -> Self {
+        self.palette = Some((active.clone(), disabled));
+        self
     }
 
     pub fn properties(
@@ -761,28 +989,49 @@ impl StyleSheet {
             .collect();
         rules.sort_by_key(|(index, (selector, _))| (selector.specificity, *index));
         let mut properties = BTreeMap::new();
+        let palette = self.palette.as_ref().map(|(active, disabled)| {
+            if state.0 & WidgetState::DISABLED.0 != 0 { disabled } else { active }
+        });
         for (_, (_, declarations)) in rules {
             for (key, value) in declarations {
-                if key == "border" {
-                    if value == "none" {
-                        properties.insert("border-width".to_owned(), "0".to_owned());
-                        properties.remove("border-color");
-                    } else {
-                        if let Some(width) =
-                            value.split_whitespace().find(|word| length(word).is_some())
-                        {
-                            properties.insert("border-width".to_owned(), width.to_owned());
-                        }
-                        if let Some(color) = value
-                            .split_whitespace()
-                            .find(|word| parse_qcolor(word).is_some())
-                        {
-                            properties.insert("border-color".to_owned(), color.to_owned());
+                let resolved;
+                let value = if let Some(palette) = palette
+                    && value.contains("palette(")
+                    && !value.contains("url(")
+                {
+                    resolved = resolve_palette(value, palette);
+                    &resolved
+                } else {
+                    value
+                };
+                if matches!(key.as_str(), "padding" | "margin") {
+                    let minimum = if key == "margin" { -512.0 } else { 0.0 };
+                    if let Some(values) = sides(value, |value| px_length(value, minimum)) {
+                        for (side, length) in SIDES.into_iter().zip(values) {
+                            properties.insert(format!("{key}-{side}"), length.to_string());
                         }
                     }
-                } else if key == "background"
-                    && (parse_qcolor(value).is_some() || Gradient::parse(value).is_some())
-                {
+                }
+                if key == "border-radius" && let Some(radius) = length(value) {
+                    for corner in CORNERS {
+                        properties.insert(format!("border-{corner}-radius"), radius.to_string());
+                    }
+                }
+                if key == "border-width" && let Some(values) = sides(value, length) {
+                    for (side, width) in SIDES.into_iter().zip(values) {
+                        properties.insert(format!("border-{side}-width"), width.to_string());
+                    }
+                }
+                if key == "border-color" && parse_qcolor(value).is_some() {
+                    for side in SIDES {
+                        properties.remove(&format!("border-{side}-color"));
+                    }
+                }
+                if key == "font" {
+                    font_declarations(&mut properties, value);
+                }
+                border_declarations(&mut properties, key, value);
+                if key == "background" && (parse_qcolor(value).is_some() || Gradient::parse(value).is_some()) {
                     properties.insert("background-color".to_owned(), value.clone());
                 }
                 properties.insert(key.clone(), value.clone());
@@ -832,13 +1081,6 @@ impl StyleSheet {
         }
         let props = self.scoped_properties(classes, ancestors, subcontrol, name, state);
         let color = |key: &str| props.get(key).and_then(|value| parse_qcolor(value));
-        let border = props.get("border").map(String::as_str).unwrap_or_default();
-        let border_width = if border == "none" {
-            Some(0.0)
-        } else {
-            border.split_whitespace().find_map(length)
-        };
-        let border_color = border.split_whitespace().find_map(parse_qcolor);
         let minimum_width = props
             .get("min-width")
             .or_else(|| props.get("width"))
@@ -850,6 +1092,20 @@ impl StyleSheet {
         let gradient = props
             .get("background-color")
             .and_then(|value| Gradient::parse(value));
+        let padding_sides = SIDES.map(|side| props.get(&format!("padding-{side}")).and_then(|value| length(value)));
+        let padding = padding_sides.iter().any(Option::is_some).then(|| {
+            let [top, right, bottom, left] = padding_sides.map(|side| side.unwrap_or(0.0));
+            egui::vec2((left + right) * 0.5, (top + bottom) * 0.5)
+        });
+        let corners = CORNERS.map(|corner| {
+            props.get(&format!("border-{corner}-radius"))
+                .and_then(|value| length(value))
+                .map(|radius| radius.min(255.0).round() as u8)
+        });
+        let radius = corners.iter().any(Option::is_some).then(|| {
+            let [nw, ne, se, sw] = corners.map(|radius| radius.unwrap_or(0));
+            CornerRadius { nw, ne, se, sw }
+        });
         let style = WidgetStyle {
             background: color("background-color").or_else(|| {
                 gradient
@@ -858,16 +1114,19 @@ impl StyleSheet {
             }),
             gradient,
             foreground: color("color"),
-            border_color: color("border-color").or(border_color),
+            font_size: props.get("font-size").and_then(|value| super::font_size(value)),
+            font_family: props.get("font-family").map(|value| value.as_str().into()),
+            bold: props.get("font-weight").and_then(|value| font_weight(value)),
+            border_color: color("border-color"),
             border_width: props
                 .get("border-width")
-                .and_then(|value| length(value))
-                .or(border_width),
-            radius: props
-                .get("border-radius")
-                .and_then(|value| length(value))
-                .map(|value| value.min(255.0).round() as u8),
-            padding: props.get("padding").and_then(|value| padding(value)),
+                .and_then(|value| length(value)),
+            radius,
+            padding,
+            padding_sides,
+            tab_margin: SIDES.map(|side| props.get(&format!("margin-{side}")).and_then(|value| px_length(value, -512.0))),
+            edge_border_widths: SIDES.map(|side| props.get(&format!("border-{side}-width")).and_then(|value| length(value))),
+            edge_border_colors: SIDES.map(|side| color(&format!("border-{side}-color"))),
             minimum: (minimum_width.is_some() || minimum_height.is_some())
                 .then(|| egui::vec2(minimum_width.unwrap_or(0.0), minimum_height.unwrap_or(0.0))),
             spacing: props.get("spacing").and_then(|value| length(value)),
@@ -875,6 +1134,10 @@ impl StyleSheet {
                 .get("image")
                 .or_else(|| props.get("background-image"))
                 .and_then(|value| self.asset(value)),
+            offset: egui::vec2(
+                props.get("left").and_then(|value| px_length(value, -512.0)).unwrap_or_default(),
+                props.get("top").and_then(|value| px_length(value, -512.0)).unwrap_or_default(),
+            ),
         };
         if let Ok(mut cache) = self.cache.lock() {
             cache.insert(key, style.clone());
@@ -1137,7 +1400,7 @@ mod tests {
             WidgetState::default(),
         );
         assert_eq!(button.background, parse_qcolor("#223344"));
-        assert_eq!(button.radius, Some(8));
+        assert_eq!(button.radius, Some(CornerRadius::same(8)));
         assert_eq!(button.padding, Some(egui::vec2(9.0, 3.0)));
         assert_eq!(button.minimum, Some(egui::vec2(0.0, 28.0)));
         assert_eq!(button.border_width, Some(2.0));
@@ -1174,6 +1437,115 @@ mod tests {
             parse_qcolor("#008800")
         );
         Ok(())
+    }
+
+    #[test]
+    fn exact_classes_and_toolbar_states_match_the_mapped_qt_widget() {
+        let sheet = StyleSheet::parse(
+            r#"
+                .QToolButton { color: red; }
+                QToolBar:vertical > [class~="ActionButton"] { color: green; }
+                .WideBar#instanceToolBar > QToolButton:hover { color: blue; }
+                QToolBar:horizontal > QToolButton { color: yellow; }
+            "#,
+            Path::new("."),
+        );
+        let toolbar = WidgetAncestor {
+            classes: &["QWidget", "QToolBar", "WideBar"],
+            name: Some("instanceToolBar"),
+            state: WidgetState::VERTICAL,
+        };
+        let button = &["QWidget", "QAbstractButton", "QToolButton", "ActionButton"];
+        assert_eq!(sheet.style(button, None, WidgetState::default()).foreground, None);
+        assert_eq!(
+            sheet.scoped_style(button, &[toolbar], None, None, WidgetState::default()).foreground,
+            parse_qcolor("green")
+        );
+        assert_eq!(
+            sheet.scoped_style(button, &[toolbar], None, None, WidgetState::HOVER).foreground,
+            parse_qcolor("blue")
+        );
+        assert_eq!(sheet.style(&["QToolButton"], None, WidgetState::default()).foreground, Some(Color32::RED));
+    }
+
+    #[test]
+    fn palette_roles_and_side_padding_follow_the_cascade() {
+        let theme = super::super::ResolvedTheme::dark();
+        let sheet = StyleSheet::parse(
+            r#"
+                QPushButton {
+                    color: palette(button-text);
+                    border: 2px solid palette(highlight);
+                    padding: 4px 8px;
+                    padding-left: 2px;
+                }
+                QPushButton:hover {
+                    background: qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 palette(base),stop:1 palette(button));
+                    padding: 5px;
+                }
+            "#,
+            Path::new("."),
+        ).with_palette(&theme.active, theme.disabled.clone());
+        let normal = sheet.style(&["QPushButton"], None, WidgetState::default());
+        assert_eq!(normal.foreground, Some(theme.active.button_text));
+        assert_eq!(normal.border_color, Some(theme.active.highlight));
+        assert_eq!(normal.padding, Some(egui::vec2(5.0, 4.0)));
+        let disabled = sheet.style(&["QPushButton"], None, WidgetState::DISABLED);
+        assert_eq!(disabled.foreground, Some(theme.disabled.button_text));
+        let hovered = sheet.style(&["QPushButton"], None, WidgetState::HOVER);
+        assert_eq!(hovered.padding, Some(egui::vec2(5.0, 5.0)));
+        let gradient = hovered.gradient.unwrap();
+        assert_eq!(gradient.color_at(egui::vec2(0.0, 0.5)), theme.active.base);
+        assert_eq!(gradient.color_at(egui::vec2(1.0, 0.5)), theme.active.button);
+    }
+
+    #[test]
+    fn subcontrol_font_shorthand_and_state_overrides_follow_declaration_order() {
+        let sheet = StyleSheet::parse(
+            r#"QTabBar::tab { font-weight: normal; font: bold 12pt "Courier New", monospace; }
+               QTabBar::tab:selected { font-size: 18px; font-weight: 400; }
+               QTabBar::tab:disabled { font: 10px sans-serif; }"#,
+            Path::new("."),
+        );
+        let tab = |state| sheet.style(&["QTabBar"], Some("tab"), state);
+        let normal = tab(WidgetState::default());
+        assert_eq!(normal.font_size, Some(16.0));
+        assert_eq!(normal.bold, Some(true));
+        let selected = tab(WidgetState::SELECTED);
+        assert_eq!(selected.font_size, Some(18.0));
+        assert_eq!(selected.bold, Some(false));
+        assert_eq!(selected.font_family, normal.font_family);
+        let disabled = tab(WidgetState::DISABLED);
+        assert_eq!(disabled.font_size, Some(10.0));
+        assert_eq!(disabled.bold, Some(false));
+        assert_eq!(disabled.font_family.as_deref(), Some("sans-serif"));
+    }
+
+    #[test]
+    fn tab_box_model_preserves_cascading_margins_and_asymmetric_edges() {
+        let sheet = StyleSheet::parse(
+            r#"
+                QTabBar::tab {
+                    border: 2px solid rgb(25, 40, 55);
+                    border-radius: 3px;
+                    border-top-left-radius: 7px;
+                    border-bottom: 4px solid #405060;
+                    padding: 1px 11px 2px 5px;
+                    margin: 0px;
+                }
+                QTabBar::tab:selected { margin-left: -4px; }
+                QTabBar::tab:first:selected { margin-left: 0px; }
+            "#,
+            Path::new("."),
+        );
+        let middle = sheet.style(&["QTabBar"], Some("tab"), WidgetState::SELECTED);
+        assert_eq!(middle.radius, Some(CornerRadius { nw: 7, ne: 3, se: 3, sw: 3 }));
+        assert_eq!(middle.padding_sides(egui::Vec2::ZERO), [1.0, 11.0, 2.0, 5.0]);
+        assert_eq!(middle.tab_margin, [Some(0.0), Some(0.0), Some(0.0), Some(-4.0)]);
+        assert_eq!(middle.side_stroke(0, Stroke::NONE), Stroke::new(2.0_f32, Color32::from_rgb(25, 40, 55)));
+        assert_eq!(middle.side_stroke(2, Stroke::NONE), Stroke::new(4.0_f32, Color32::from_rgb(64, 80, 96)));
+        let first = sheet.style(&["QTabBar"], Some("tab"), WidgetState::SELECTED.with(WidgetState::FIRST, true));
+        assert_eq!(first.tab_margin[3], Some(0.0));
     }
 
     #[test]

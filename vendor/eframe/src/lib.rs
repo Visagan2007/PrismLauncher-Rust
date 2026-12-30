@@ -153,6 +153,47 @@ pub use {egui_glow, glow};
 #[cfg(feature = "wgpu")]
 pub use {egui_wgpu, wgpu};
 
+/// Native windows backing Glow viewports, for desktop integrations that
+/// require the actual window (including detached instance editors).
+#[cfg(all(target_os = "linux", feature = "glow"))]
+pub mod native_window {
+    use std::sync::{Arc, Weak};
+    pub use winit::window::Window;
+
+    pub(crate) fn register(ctx: &egui::Context, id: egui::ViewportId, window: &Arc<Window>) {
+        ctx.data_mut(|data| data.insert_temp(id.0, Arc::downgrade(window)));
+    }
+
+    /// Native drag sessions consume the mouse release outside winit.
+    pub fn finish_pointer_drag(ctx: &egui::Context) {
+        let id = ctx.viewport_id();
+        ctx.data_mut(|data| data.insert_temp(id.0, true));
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn update_input(ctx: &egui::Context, input: &mut egui::RawInput) {
+        if ctx.data_mut(|data| data.remove_temp::<bool>(input.viewport_id.0)).unwrap_or(false) {
+            input.events.push(egui::Event::PointerButton {
+                pos: ctx.input(|i| i.pointer.latest_pos()).unwrap_or_default(),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: input.modifiers,
+            });
+            input.events.push(egui::Event::PointerGone);
+        }
+    }
+
+    /// Obtain the native window for the current viewport, if it is still open.
+    pub fn current(ctx: &egui::Context) -> Option<Arc<Window>> {
+        for_viewport(ctx, ctx.viewport_id())
+    }
+
+    /// Obtain the native window for a specific viewport, if it is still open.
+    pub fn for_viewport(ctx: &egui::Context, id: egui::ViewportId) -> Option<Arc<Window>> {
+        ctx.data(|data| data.get_temp::<Weak<Window>>(id.0))?.upgrade()
+    }
+}
+
 mod epi;
 
 // Re-export everything in `epi` so `eframe` users don't have to care about what `epi` is:

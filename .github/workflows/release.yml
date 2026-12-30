@@ -154,29 +154,6 @@ jobs:
         run: |
           codesign --force --sign - "release-assets/$RELEASE_ASSET"
           codesign --verify --strict "release-assets/$RELEASE_ASSET"
-      - name: Package Windows installer and portable ZIP
-        if: runner.os == 'Windows' && (inputs.verify_only || env.TAG != 'v0.6.1')
-        shell: pwsh
-        run: |
-          if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue) -and
-              -not (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe") -and
-              -not (Test-Path "$env:ProgramFiles\NSIS\makensis.exe")) {
-            choco install nsis --yes --no-progress
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          $arch = $env:BUILD_TARGET.Split('-')[0]
-          ./scripts/package-windows.ps1 -Executable "release-assets/$env:RELEASE_ASSET" -OutputDirectory release-assets -Architecture $arch -Version $env:PACKAGE_VERSION
-      - name: Smoke-test Windows packages
-        if: runner.os == 'Windows' && (inputs.verify_only || env.TAG != 'v0.6.1')
-        shell: pwsh
-        run: |
-          $base = "release-assets/" + [IO.Path]::GetFileNameWithoutExtension($env:RELEASE_ASSET)
-          $arch = $env:BUILD_TARGET.Split('-')[0]
-          $env:PRISM_TEST_INSTALLER = (Get-Item -LiteralPath "$base-setup.exe").FullName
-          $env:PRISM_TEST_INSTALLER_BINARY = (Get-Item -LiteralPath "$base.exe").FullName
-          cargo +stable test --locked --target $env:BUILD_TARGET native_installer_extracts_payload_without_changing_registration -- --ignored
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./scripts/smoke-windows-package.ps1 -Executable "$base.exe" -Installer "$base-setup.exe" -PortableZip "$base-portable.zip" -Architecture $arch -Version $env:PACKAGE_VERSION
       - name: Test updater and install link handling
         if: inputs.verify_only || env.TAG != 'v0.6.1'
         shell: bash
@@ -291,6 +268,164 @@ jobs:
           arch="${BUILD_TARGET%%-*}"
           bash scripts/package-linux.sh "release-assets/$RELEASE_ASSET" "$PACKAGE_VERSION" release-assets "$arch"
           bash scripts/smoke-linux-package.sh release-assets "$PACKAGE_VERSION" "$arch"
+      - name: Stage Windows executable for packaging
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: standalone-${{ matrix.asset }}
+          path: release-assets/${{ matrix.asset }}
+          if-no-files-found: error
+          overwrite: true
+      - name: Attest release artifacts
+        if: runner.os != 'Windows' && !inputs.verify_only
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release-assets/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os != 'Windows'
+        with:
+          name: ${{ matrix.asset }}
+          path: release-assets/
+          if-no-files-found: error
+          overwrite: true
+
+  # Azure Artifact Signing requires an x64 Windows runner, even for ARM64 payloads.
+  # The standalone executable must be signed before embedding it in the ZIP and installer.
+  windows_package:
+    name: Package Windows ${{ matrix.arch }}
+    needs: [version, build]
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            asset: PrismLauncher-Rust-windows-x86_64.exe
+          - arch: aarch64
+            asset: PrismLauncher-Rust-windows-aarch64.exe
+    env:
+      ARCHITECTURE: ${{ matrix.arch }}
+      RELEASE_ASSET: ${{ matrix.asset }}
+      PACKAGE_VERSION: ${{ needs.version.outputs.package_version }}
+      # Enable only with the project's own Azure OIDC identity and certificate profile.
+      SIGN_WINDOWS: ${{ vars.PRISM_WINDOWS_SIGNING == 'true' && !inputs.verify_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: standalone-${{ matrix.asset }}
+          path: release-assets
+      - name: Login to Azure for Windows signing
+        if: env.SIGN_WINDOWS == 'true'
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ secrets.PRISM_AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.PRISM_AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.PRISM_AZURE_SUBSCRIPTION_ID }}
+      - name: Sign Windows executable
+        if: env.SIGN_WINDOWS == 'true'
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.PRISM_AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.PRISM_AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.PRISM_AZURE_CERTIFICATE_PROFILE }}
+          files: ${{ github.workspace }}\release-assets\${{ matrix.asset }}
+          exclude-environment-credential: true
+      - name: Package Windows installer and portable ZIP
+        if: inputs.verify_only || env.TAG != 'v0.6.1'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue) -and
+              -not (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe") -and
+              -not (Test-Path "$env:ProgramFiles\NSIS\makensis.exe")) {
+            choco install nsis --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          ./scripts/package-windows.ps1 -Executable "release-assets/$env:RELEASE_ASSET" -OutputDirectory release-assets -Architecture $env:ARCHITECTURE -Version $env:PACKAGE_VERSION
+      - name: Sign Windows installer
+        if: env.SIGN_WINDOWS == 'true' && env.TAG != 'v0.6.1'
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.PRISM_AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.PRISM_AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.PRISM_AZURE_CERTIFICATE_PROFILE }}
+          files: ${{ github.workspace }}\release-assets\PrismLauncher-Rust-windows-${{ matrix.arch }}-setup.exe
+          exclude-environment-credential: true
+      - name: Verify Authenticode signatures
+        if: env.SIGN_WINDOWS == 'true'
+        shell: pwsh
+        run: |
+          $files = @("release-assets/$env:RELEASE_ASSET")
+          if ($env:TAG -ne "v0.6.1") {
+            $files += "release-assets/PrismLauncher-Rust-windows-$env:ARCHITECTURE-setup.exe"
+          }
+          foreach ($file in $files) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $file
+            if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {
+              throw "Invalid or missing timestamped signature for $file."
+            }
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packaged-${{ matrix.asset }}
+          path: release-assets/
+          if-no-files-found: error
+          overwrite: true
+
+  windows_verify:
+    name: Verify Windows packages on ${{ matrix.target }}
+    needs: [version, windows_package]
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: PrismLauncher-Rust-windows-x86_64.exe
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            asset: PrismLauncher-Rust-windows-aarch64.exe
+    env:
+      BUILD_TARGET: ${{ matrix.target }}
+      RELEASE_ASSET: ${{ matrix.asset }}
+      PACKAGE_VERSION: ${{ needs.version.outputs.package_version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packaged-${{ matrix.asset }}
+          path: release-assets
+      - name: Prepare Rust for the installer extraction test
+        if: inputs.verify_only || env.TAG != 'v0.6.1'
+        run: |
+          rustup update stable --no-self-update
+          rustup target add --toolchain stable "$env:BUILD_TARGET"
+      - name: Smoke-test Windows packages
+        if: inputs.verify_only || env.TAG != 'v0.6.1'
+        shell: pwsh
+        run: |
+          $base = "release-assets/" + [IO.Path]::GetFileNameWithoutExtension($env:RELEASE_ASSET)
+          $arch = $env:BUILD_TARGET.Split('-')[0]
+          $env:PRISM_TEST_INSTALLER = (Get-Item -LiteralPath "$base-setup.exe").FullName
+          $env:PRISM_TEST_INSTALLER_BINARY = (Get-Item -LiteralPath "$base.exe").FullName
+          cargo +stable test --locked --target $env:BUILD_TARGET native_installer_extracts_payload_without_changing_registration -- --ignored
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/smoke-windows-package.ps1 -Executable "$base.exe" -Installer "$base-setup.exe" -PortableZip "$base-portable.zip" -Architecture $arch -Version $env:PACKAGE_VERSION
       - name: Attest release artifacts
         if: inputs.verify_only != true
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
@@ -305,7 +440,7 @@ jobs:
 
   publish:
     if: inputs.verify_only != true
-    needs: [version, build]
+    needs: [version, build, windows_verify]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -321,6 +456,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: PrismLauncher-Rust-*
           path: release-assets
           merge-multiple: true
       - name: Verify release executables and platform packages

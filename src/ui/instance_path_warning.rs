@@ -1,5 +1,45 @@
 use std::path::{Path, PathBuf};
 
+pub(super) fn noexec_warning(jvm_args: &str) -> Option<&'static str> {
+    tmp_warning(jvm_args, tmp_noexec)
+}
+
+fn tmp_warning(jvm_args: &str, noexec: impl FnOnce() -> bool) -> Option<&'static str> {
+    if jvm_args.contains("java.io.tmpdir") || !noexec() {
+        return None;
+    }
+    Some(
+        "Your /tmp directory is currently mounted with the 'noexec' flag enabled.\n\
+         Some versions of Minecraft may not launch.\n\n\
+         You may solve this issue by remounting /tmp as 'exec' or setting the java.io.tmpdir JVM argument to a writeable directory in a filesystem where the 'exec' flag is set (e.g., /home/user/.local/tmp)",
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn tmp_noexec() -> bool {
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: The path is NUL-terminated and statvfs initializes stats on success.
+    unsafe {
+        libc::statvfs(c"/tmp".as_ptr(), stats.as_mut_ptr()) == 0
+            && stats.assume_init().f_flag & libc::ST_NOEXEC != 0
+    }
+}
+
+#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+fn tmp_noexec() -> bool {
+    let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: The path is NUL-terminated and statfs initializes stats on success.
+    unsafe {
+        libc::statfs(c"/tmp".as_ptr(), stats.as_mut_ptr()) == 0
+            && u64::from(stats.assume_init().f_flags) & libc::MNT_NOEXEC as u64 != 0
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
+fn tmp_noexec() -> bool {
+    false
+}
+
 pub(super) fn picker_warning(picked: &Path, flatpak: bool) -> Option<&'static str> {
     let canonical = picked.canonicalize().ok();
     if has_exclamation(picked) || canonical.as_deref().is_some_and(has_exclamation) {
@@ -75,6 +115,15 @@ pub(super) enum FolderChoice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn noexec_warning_respects_jvm_tmpdir_override() {
+        let warning = tmp_warning("-Xmx2G", || true).unwrap();
+        assert!(warning.contains("/tmp") && warning.contains("noexec"));
+        assert!(warning.contains("java.io.tmpdir"));
+        assert!(tmp_warning("", || false).is_none());
+        assert!(tmp_warning("-Djava.io.tmpdir=/home/user/tmp", || unreachable!()).is_none());
+    }
 
     #[test]
     fn reports_unsafe_startup_locations() {

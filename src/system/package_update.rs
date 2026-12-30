@@ -17,9 +17,12 @@ const UNINSTALLER: &str = "Uninstall Prism Launcher Rust.exe";
 const DESKTOP_ID: &str = "io.github.visagan2007.prismlauncherrust";
 
 pub(super) fn classify(executable: &Path) -> UpdateArtifact {
+    #[cfg(any(windows, target_os = "linux"))]
     let Some(parent) = executable.parent() else {
         return UpdateArtifact::Executable;
     };
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let _ = executable;
     #[cfg(windows)]
     {
         if executable

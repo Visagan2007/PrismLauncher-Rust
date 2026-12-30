@@ -102,7 +102,7 @@ fn main() -> Result<()> {
         && command.launch.is_none() && command.show_instance.is_none() && imports.is_empty() {
         ui::profile_migration::offer(&root).map_err(|error| show_startup_error(&root, error))?
     } else {
-        None
+        Default::default()
     };
     if let Err(error) = system::launcher_log::init(&root) {
         eprintln!("Could not initialize launcher logs: {error:#}");
@@ -119,7 +119,7 @@ fn main() -> Result<()> {
     #[cfg(target_os = "macos")]
     let mac_open = system::macos_open::MacOpenEvents::register()
         .map_err(|error| show_startup_error(&root, error))?;
-    let (store, saved) = if migration.is_none() {
+    let (store, saved) = if migration.is_empty() {
         let (store, saved) = Store::open_with_settings(root.clone())
             .map_err(|error| show_startup_error(&root, error))?;
         (Some(store), saved)
@@ -140,7 +140,7 @@ fn main() -> Result<()> {
     } else if store.is_some() {
         ui::initial_main_window(&root, saved)
     } else {
-        ui::restore_main_window(&root)
+        ui::profile_migration::initial_window()
     };
     #[cfg(target_os = "linux")]
     {
@@ -190,10 +190,10 @@ fn main() -> Result<()> {
                 }
                 Ok(launcher)
             };
-            if let Some(candidate) = migration {
+            if !migration.is_empty() {
                 Ok(Box::new(ui::profile_migration::MigrationApp::start(
-                    &cc.egui_ctx, candidate, migration_root, initialize,
-                )?))
+                    &cc.egui_ctx, migration, migration_root, initialize,
+                )))
             } else {
                 Ok(Box::new(initialize(&cc.egui_ctx)?))
             }

@@ -579,12 +579,12 @@ pub(super) fn fusion_group_box_impl<R>(
 ) -> R {
     let title = tr(title);
     let title = title.as_ref();
-    let title_font = FontId::proportional(12.5);
     use super::theme::stylesheet::WidgetState;
     let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
     let state = WidgetState::default().with(WidgetState::DISABLED, !ui.is_enabled());
     let group = theme.widget(&["QWidget", "QGroupBox"], None, state);
     let title_style = theme.widget(&["QGroupBox"], Some("title"), state);
+    let title_font = title_style.font(ui, group.font(ui, FontId::proportional(12.5)));
     let text_color = title_style.foreground.or(group.foreground).unwrap_or_else(|| if ui.is_enabled() {
         ui.visuals().text_color()
     } else {
@@ -644,7 +644,7 @@ pub(super) fn fusion_group_box_impl<R>(
     let right_x = left_x + width;
     let p = ui.painter();
     if let Some((index, fill)) = background_shape.zip(group.background) {
-        p.set(index, egui::Shape::rect_filled(egui::Rect::from_min_max(pos2(left_x, border_top_y), pos2(right_x, box_bottom)), group.radius.unwrap_or(0), fill));
+        p.set(index, egui::Shape::rect_filled(egui::Rect::from_min_max(pos2(left_x, border_top_y), pos2(right_x, box_bottom)), group.radius.unwrap_or(CornerRadius::ZERO), fill));
     }
     if let Some(galley) = title_galley {
         let title_x = if align_left {
@@ -722,15 +722,15 @@ fn paint_prism_checkbox(
     let indicator_style = theme.widget(&["QCheckBox"], Some("indicator"), initial);
     let indicator_size = indicator_style.minimum.map_or(vec2(14.0, 14.0), |size| vec2(
         if size.x > 0.0 { size.x } else { 14.0 }, if size.y > 0.0 { size.y } else { 14.0 }));
-    let row_h = 16.5_f32.max(indicator_size.y);
-    let font = FontId::proportional(12.5);
     let checkbox_style = theme.widget(&["QWidget", "QAbstractButton", "QCheckBox"], None, initial);
+    let font = checkbox_style.font(ui, FontId::proportional(12.5));
     let text_color = checkbox_style.foreground.unwrap_or(if enabled {
         theme.active.text
     } else {
         theme.disabled.text
     });
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, text_color);
+    let row_h = 16.5_f32.max(indicator_size.y).max(galley.size().y);
     let icon_space = if icon.is_some() { 20.0 } else { 0.0 };
     let label_spacing = checkbox_style.spacing.unwrap_or(6.0);
     let desired_w = (indicator_size.x + label_spacing + icon_space + galley.size().x + 2.0).max(20.0);
@@ -749,7 +749,7 @@ fn paint_prism_checkbox(
     let state = initial.with(WidgetState::CHECKED, *checked).with(WidgetState::HOVER, resp.hovered())
         .with(WidgetState::PRESSED, resp.is_pointer_button_down_on()).with(WidgetState::FOCUS, resp.has_focus());
     let indicator_style = theme.widget(&["QCheckBox"], Some("indicator"), state);
-    let radius = f32::from(indicator_style.radius.unwrap_or(3));
+    let radius = indicator_style.radius.unwrap_or(CornerRadius::same(3));
     if *checked {
         let fill = indicator_style.background.unwrap_or(if enabled { accent } else { accent.gamma_multiply(0.45) });
         indicator_style.paint_background(p, indicator, radius, fill);
@@ -794,14 +794,14 @@ pub(super) fn prism_radio<T: PartialEq + Copy>(ui: &mut Ui, current: &mut T, val
     let indicator_style = theme.widget(&["QRadioButton"], Some("indicator"), initial);
     let indicator_size = indicator_style.minimum.map_or(vec2(13.0, 13.0), |size| vec2(
         if size.x > 0.0 { size.x } else { 13.0 }, if size.y > 0.0 { size.y } else { 13.0 }));
-    let row_h = 16.5_f32.max(indicator_size.y);
-    let font = FontId::proportional(12.5);
+    let font = radio_style.font(ui, FontId::proportional(12.5));
     let text_color = radio_style.foreground.unwrap_or(if enabled {
         theme.active.text
     } else {
         theme.disabled.text
     });
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, text_color);
+    let row_h = 16.5_f32.max(indicator_size.y).max(galley.size().y);
     let spacing = radio_style.spacing.unwrap_or(6.0);
     let desired_w = (indicator_size.x + spacing + galley.size().x + 2.0).max(20.0);
     let (rect, mut resp) = ui.allocate_exact_size(vec2(desired_w, row_h), Sense::click());
@@ -1055,32 +1055,54 @@ pub(super) fn tab_bar<T: Copy + PartialEq>(
     let active_bg = theme.active.window;
     let inactive_bg = theme.active.alternate_base;
     use super::theme::stylesheet::WidgetState;
-    let classes = &["QTabBar"];
+    let classes = &["QWidget", "QTabBar"];
+    let base_font = theme.widget(classes, None, WidgetState::default()).font(ui, FontId::proportional(12.5));
     let tab_style = |state| theme.widget(classes, Some("tab"), state);
-    let normal = tab_style(WidgetState::default());
-    let active = tab_style(WidgetState::SELECTED);
-    let bar_h = normal.minimum.into_iter().chain(active.minimum).fold(25.0_f32, |height, size| height.max(size.y));
+    let states = tabs.iter().enumerate().map(|(index, (tab, _))| {
+        let position = match (index, tabs.len()) {
+            (_, 1) => WidgetState::ONLY_ONE,
+            (0, _) => WidgetState::FIRST,
+            (i, len) if i + 1 == len => WidgetState::LAST,
+            _ => WidgetState::MIDDLE,
+        };
+        let state = WidgetState::TOP
+            .with(position, true)
+            .with(WidgetState::SELECTED, *current == *tab)
+            .with(WidgetState::DISABLED, !ui.is_enabled())
+            .with(WidgetState::PREVIOUS_SELECTED, index > 0 && tabs[index - 1].0 == *current)
+            .with(WidgetState::NEXT_SELECTED, tabs.get(index + 1).is_some_and(|next| next.0 == *current));
+        let style = tab_style(state);
+        let font = style.font(ui, base_font.clone());
+        (state, style, font)
+    }).collect::<Vec<_>>();
+    let bar_h = states.iter().fold(25.0_f32, |height, (_, style, font)| {
+        let [top, _, bottom, _] = style.tab_margin.map(|margin| margin.unwrap_or(0.0));
+        let [pad_top, _, pad_bottom, _] = style.padding_sides(Vec2::ZERO);
+        let text_height = ui.fonts(|fonts| fonts.row_height(font)) + pad_top + pad_bottom;
+        height.max(style.minimum.map_or(0.0, |size| size.y).max(text_height) + top + bottom)
+    });
     let (bar_rect, bar) = ui.allocate_exact_size(vec2(width, bar_h), Sense::hover());
     let ctx = ui.ctx().clone();
     super::accessibility::container(&ctx, bar.id, egui::accesskit::Role::TabList, accessible_name);
     let mut x = bar_rect.left();
     ctx.with_accessibility_parent(bar.id, || {
-        for (tab, source_label) in tabs {
+        for ((tab, source_label), (state, initial_style, font)) in tabs.iter().zip(states) {
             let label = tr(source_label);
             let selected = *current == *tab;
-            let state = WidgetState::default().with(WidgetState::SELECTED, selected).with(WidgetState::DISABLED, !ui.is_enabled());
-            let initial_style = tab_style(state);
             let galley = ui.painter().layout_no_wrap(
                 label.to_string(),
-                FontId::proportional(12.5),
+                font,
                 Color32::PLACEHOLDER,
             );
-            let tab_w = (galley.size().x + initial_style.padding.map_or(18.0, |padding| 2.0 * padding.x))
+            let [pad_top, pad_right, pad_bottom, pad_left] = initial_style.padding_sides(vec2(9.0, 0.0));
+            let tab_w = (galley.size().x + pad_left + pad_right)
                 .max(initial_style.minimum.map_or(0.0, |size| size.x));
-            let top_offset = if selected { 0.0 } else { 2.0 };
+            let [margin_top, margin_right, margin_bottom, margin_left] = initial_style.tab_margin;
+            let top_offset = margin_top.unwrap_or(if selected { 0.0 } else { 2.0 });
+            let left = x + margin_left.unwrap_or(0.0);
             let tab_rect = egui::Rect::from_min_max(
-                pos2(x, bar_rect.top() + top_offset),
-                pos2(x + tab_w, bar_rect.bottom()),
+                pos2(left, bar_rect.top() + top_offset),
+                pos2(left + tab_w, bar_rect.bottom() - margin_bottom.unwrap_or(0.0)),
             );
             let tab_hit = tab_rect.intersect(bar_rect);
             let resp = if tab_hit.is_positive() {
@@ -1100,17 +1122,17 @@ pub(super) fn tab_bar<T: Copy + PartialEq>(
             };
             let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(bar_rect));
             let styled = tab_style(state.with(WidgetState::HOVER, resp.as_ref().is_some_and(egui::Response::hovered))
+                .with(WidgetState::PRESSED, resp.as_ref().is_some_and(egui::Response::is_pointer_button_down_on))
                 .with(WidgetState::FOCUS, resp.as_ref().is_some_and(egui::Response::has_focus)));
-            let border = styled.stroke(border);
-            styled.paint_background(&p, tab_rect, styled.radius.unwrap_or(0), bg);
-            p.hline(tab_rect.x_range(), tab_rect.top(), border);
-            p.vline(tab_rect.left(), tab_rect.y_range(), border);
-            p.vline(tab_rect.right(), tab_rect.y_range(), border);
-            if !selected {
-                p.hline(tab_rect.x_range(), bar_rect.bottom(), border);
+            if tab_rect.is_positive() {
+                let radius = styled.radius.unwrap_or(CornerRadius::ZERO);
+                styled.paint_background(&p, tab_rect, radius, bg);
+                let edges = [0, 1, 2, 3].map(|side| styled.side_stroke(side, border));
+                paint_tab_edges(&p, tab_rect, radius, edges, !selected || styled.has_border());
             }
+            let label_center = tab_rect.center() + vec2(pad_left - pad_right, pad_top - pad_bottom) * 0.5;
             p.galley(
-                pos2(tab_rect.center().x - galley.size().x * 0.5, tab_rect.center().y - galley.size().y * 0.5),
+                label_center - galley.size() * 0.5,
                 galley,
                 styled.foreground.unwrap_or_else(|| if selected {
                     ui.visuals().strong_text_color()
@@ -1122,11 +1144,49 @@ pub(super) fn tab_bar<T: Copy + PartialEq>(
                 super::accessibility::selectable(&response, egui::accesskit::Role::Tab, &label, selected);
                 super::accessibility::paint_focus(ui, &response);
             }
-            x += tab_w;
+            x += (tab_w + margin_left.unwrap_or(0.0) + margin_right.unwrap_or(0.0)).max(1.0);
         }
     });
     if x < bar_rect.right() {
         ui.painter().hline(x..=bar_rect.right(), bar_rect.bottom(), border);
+    }
+}
+
+fn paint_tab_edges(
+    painter: &egui::Painter, rect: egui::Rect, radius: CornerRadius, edges: [Stroke; 4], bottom: bool,
+) {
+    if radius == CornerRadius::ZERO {
+        painter.hline(rect.x_range(), rect.top(), edges[0]);
+        painter.vline(rect.right(), rect.y_range(), edges[1]);
+        if bottom {
+            painter.hline(rect.x_range(), rect.bottom(), edges[2]);
+        }
+        painter.vline(rect.left(), rect.y_range(), edges[3]);
+        return;
+    }
+    let max_radius = rect.width().min(rect.height()) * 0.5;
+    let corners = [
+        (rect.left_top(), vec2(1.0, 1.0), radius.nw),
+        (rect.right_top(), vec2(-1.0, 1.0), radius.ne),
+        (rect.right_bottom(), vec2(-1.0, -1.0), radius.se),
+        (rect.left_bottom(), vec2(1.0, -1.0), radius.sw),
+    ];
+    for (side, stroke) in edges.into_iter().enumerate() {
+        if stroke.is_empty() || side == 2 && !bottom {
+            continue;
+        }
+        let mut points = Vec::with_capacity(10);
+        for (index, half) in [(side, -1.0), ((side + 1) % 4, 0.0)] {
+            let (corner, direction, radius) = corners[index];
+            let radius = f32::from(radius).min(max_radius);
+            let center = corner + direction * radius;
+            let tangent = (side as f32 - 1.0) * std::f32::consts::FRAC_PI_2;
+            for sample in 0..=4 {
+                let angle = tangent + (half + sample as f32 / 4.0) * std::f32::consts::FRAC_PI_4;
+                points.push(center + vec2(angle.cos(), angle.sin()) * radius);
+            }
+        }
+        painter.add(egui::Shape::line(points, stroke));
     }
 }
 
@@ -1189,7 +1249,9 @@ pub(super) fn settings_table_frame(
     let border = table_style.stroke(ui.visuals().widgets.noninteractive.bg_stroke);
     let inner_w = (width - 4.0).max(80.0);
     let total_h = height.max(60.0);
-    let header_h = header_style.minimum.map_or(22.0_f32, |minimum| 22.0_f32.max(minimum.y));
+    let header_font = header_style.font(ui, FontId::proportional(12.0));
+    let header_h = header_style.minimum.map_or(22.0_f32, |minimum| 22.0_f32.max(minimum.y))
+        .max(ui.fonts(|fonts| fonts.row_height(&header_font)));
     let inner_total_h = (total_h - 4.0).max(56.0);
     let body_h = (inner_total_h - header_h - 1.0).max(32.0);
 
@@ -1220,8 +1282,8 @@ pub(super) fn settings_table_frame(
                         pos2(x + 6.0, hdr_rect.center().y),
                         Align2::LEFT_CENTER,
                         tr(title),
-                        FontId::proportional(12.0),
-                        ui.visuals().text_color(),
+                        header_font.clone(),
+                        header_style.foreground.unwrap_or_else(|| ui.visuals().text_color()),
                     );
                 }
                 x += w;
@@ -1792,21 +1854,22 @@ fn icon_button_impl_with_override(
     } else {
         &["QWidget", "QAbstractButton", "QToolButton"]
     };
+    let orientation = if ui.layout().is_horizontal() { WidgetState::HORIZONTAL } else { WidgetState::VERTICAL };
     let ancestors = [
         WidgetAncestor { classes: &["QWidget", "QMainWindow"], name: Some("MainWindow"), state: WidgetState::default() },
-        WidgetAncestor { classes: toolbar_classes, name: Some(toolbar), state: WidgetState::default() },
+        WidgetAncestor { classes: toolbar_classes, name: Some(toolbar), state: orientation },
     ];
     let style_for = |state| theme.scoped_widget(classes, &ancestors, None, None, state);
     let base_style = style_for(state);
     let size = base_style.minimum.map_or(size, |minimum| size.max(minimum));
-    let icon_inset = base_style.padding.map_or(icon_inset, |padding| padding.x);
+    let [_, right_inset, _, icon_inset] = base_style.padding_sides(vec2(icon_inset, 0.0));
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let painter = ui.painter().with_clip_rect(rect);
     let visuals = ui.style().interact(&response);
     let state = state.with(WidgetState::HOVER, response.hovered()).with(WidgetState::FOCUS, response.has_focus())
         .with(WidgetState::PRESSED, response.is_pointer_button_down_on());
     let styled = style_for(state);
-    let radius = f32::from(styled.radius.unwrap_or(3));
+    let radius = styled.radius.unwrap_or(CornerRadius::same(3));
     if let Some(fill) = styled.background {
         styled.paint_background(&painter, rect, radius, fill);
     } else if selected {
@@ -1875,15 +1938,16 @@ fn icon_button_impl_with_override(
         label_x = icon_rect.right() + icon_gap;
     }
     if !label.is_empty() {
-        let extra_right = match arrow {
+        let extra_right: f32 = match arrow {
             DropdownArrow::SolidTriangleRight => 12.0,
             DropdownArrow::OpenChevron => 10.0,
             DropdownArrow::None => 3.0,
         };
-        let galley = egui::WidgetText::from(label).into_galley(
+        let font = styled.font(ui, egui::TextStyle::Button.resolve(ui.style()));
+        let galley = egui::WidgetText::from(egui::RichText::new(label).font(font)).into_galley(
             ui,
             Some(egui::TextWrapMode::Truncate),
-            (rect.right() - label_x - extra_right).max(0.0),
+            (rect.right() - label_x - extra_right.max(right_inset)).max(0.0),
             egui::TextStyle::Button,
         );
         let elided = galley.elided;
@@ -2001,24 +2065,30 @@ pub(super) fn menu_split_button(
     use super::theme::stylesheet::WidgetState;
     let popup_id = ui.make_persistent_id(id_salt);
     let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
-    let base = theme.button_style(WidgetState::default().with(WidgetState::DISABLED, !enabled));
+    let classes = &["QWidget", "QAbstractButton", "QToolButton"];
+    let base_state = WidgetState::MENU_BUTTON_POPUP.with(WidgetState::DISABLED, !enabled);
+    let popup_open = ui.memory(|m| m.is_popup_open(popup_id));
+    let base_state = base_state.with(WidgetState::OPEN, popup_open);
+    let base = theme.widget(classes, None, base_state);
+    let menu_base = theme.widget(classes, Some("menu-button"), base_state);
     let size = base.minimum.map_or(size, |minimum| size.max(minimum));
-    let font = egui::TextStyle::Button.resolve(ui.style());
+    let font = base.font(ui, egui::TextStyle::Button.resolve(ui.style()));
     let text_color = base.foreground.unwrap_or(if enabled {
         ui.visuals().text_color()
     } else {
         ui.visuals().weak_text_color()
     });
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, text_color);
-    let arrow_w = 18.0_f32;
-    let actual_w = size.x.max(galley.size().x + arrow_w + 20.0);
+    let arrow_w = menu_base.minimum.filter(|minimum| minimum.x > 0.0)
+        .map_or(18.0, |minimum| minimum.x + 2.0 * menu_base.border_width.unwrap_or_default());
+    let [_, pad_right, _, pad_left] = base.padding_sides(vec2(10.0, 0.0));
+    // QSS tool-button right padding reserves space for the popup button.
+    let actual_w = size.x.max(galley.size().x + pad_left + pad_right.max(10.0 + arrow_w));
     let (rect, resp) = ui.allocate_exact_size(
-        vec2(actual_w, size.y),
+        vec2(actual_w, size.y.max(galley.size().y)),
         if enabled { Sense::click() } else { Sense::hover() },
     );
     let sep_x = rect.right() - arrow_w;
-    let popup_open = ui.memory(|m| m.is_popup_open(popup_id));
-
     let widget_visuals = if !enabled {
         &ui.visuals().widgets.noninteractive
     } else if popup_open {
@@ -2028,41 +2098,61 @@ pub(super) fn menu_split_button(
     } else {
         &ui.visuals().widgets.inactive
     };
-    let state = WidgetState::default().with(WidgetState::DISABLED, !enabled)
+    let state = base_state
         .with(WidgetState::HOVER, resp.hovered()).with(WidgetState::PRESSED, resp.is_pointer_button_down_on())
-        .with(WidgetState::FOCUS, resp.has_focus()).with(WidgetState::OPEN, popup_open);
-    let styled = theme.button_style(state);
+        .with(WidgetState::FOCUS, resp.has_focus());
+    let styled = theme.widget(classes, None, state);
     let bg = styled.background.unwrap_or(if !enabled {
         widget_visuals.weak_bg_fill
     } else {
         widget_visuals.bg_fill
     });
     let stroke = styled.stroke(widget_visuals.bg_stroke);
-    let corner_radius = styled.radius.map(egui::CornerRadius::same).unwrap_or(widget_visuals.corner_radius);
+    let corner_radius = styled.radius.unwrap_or(widget_visuals.corner_radius);
     let text_color = styled.foreground.unwrap_or(text_color);
 
     let p = ui.painter();
     styled.paint_background(p, rect, corner_radius, bg);
     p.rect_stroke(rect, corner_radius, stroke, egui::StrokeKind::Inside);
-    p.vline(
-        sep_x,
-        (rect.top() + 4.0)..=(rect.bottom() - 4.0),
-        Stroke::new(1.0_f32, stroke.color.gamma_multiply(0.8)),
-    );
+    let menu_state = state.with(WidgetState::HOVER, resp.hovered()
+        && ui.input(|input| input.pointer.hover_pos().is_some_and(|pos| pos.x >= sep_x)));
+    let menu = theme.widget(classes, Some("menu-button"), menu_state);
+    let menu_rect = egui::Rect::from_min_max(pos2(sep_x, rect.top()), rect.max);
+    let menu_radius = menu.radius.unwrap_or(CornerRadius { ne: corner_radius.ne, se: corner_radius.se, ..CornerRadius::ZERO });
+    if let Some(fill) = menu.background {
+        menu.paint_background(p, menu_rect, menu_radius, fill);
+    }
+    if menu.has_border() {
+        let edges = [0, 1, 2, 3].map(|side| menu.side_stroke(side, Stroke::NONE));
+        paint_tab_edges(p, menu_rect, menu_radius, edges, true);
+    } else {
+        p.vline(
+            sep_x,
+            (rect.top() + 4.0)..=(rect.bottom() - 4.0),
+            Stroke::new(1.0_f32, stroke.color.gamma_multiply(0.8)),
+        );
+    }
     let main_rect = egui::Rect::from_min_max(rect.min, pos2(sep_x, rect.bottom()));
     p.galley(
         pos2(main_rect.center().x - galley.size().x * 0.5, main_rect.center().y - galley.size().y * 0.5),
         galley,
         text_color,
     );
-    let arrow_style = theme.widget(&["QPushButton", "QToolButton"], Some("menu-indicator"), state);
-    if let Some(texture) = arrow_style.image.as_deref().and_then(|path| super::theme::stylesheet::image_texture(ui.ctx(), path)) {
-        let area = egui::Rect::from_center_size(pos2(sep_x + arrow_w * 0.5, rect.center().y), vec2(12.0,12.0));
-        p.image(texture.id(), area, egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0,1.0)), Color32::WHITE);
+    let arrow_style = theme.widget(classes, Some("menu-arrow"), menu_state);
+    let fallback_arrow = theme.widget(&["QPushButton", "QToolButton"], Some("menu-indicator"), menu_state);
+    let menu_color = arrow_style.foreground.or(menu.foreground).unwrap_or(text_color);
+    let arrow_center = menu_rect.center() + arrow_style.offset;
+    let image = arrow_style.image.as_deref().or(fallback_arrow.image.as_deref());
+    let menu_painter = p.with_clip_rect(ui.clip_rect().intersect(menu_rect));
+    if let Some(texture) = image.and_then(|path| super::theme::stylesheet::image_texture(ui.ctx(), path)) {
+        let minimum = arrow_style.minimum.unwrap_or_default();
+        let image_size = vec2(if minimum.x > 0.0 { minimum.x } else { 12.0 }, if minimum.y > 0.0 { minimum.y } else { 12.0 });
+        let area = egui::Rect::from_center_size(arrow_center, image_size);
+        menu_painter.image(texture.id(), area, egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
     } else if theme.uses_windows11_controls() {
-        paint_vector_chevron(p, pos2(sep_x + arrow_w * 0.5, rect.center().y + 0.5), 3.0, 1.7, text_color, true);
+        paint_vector_chevron(&menu_painter, arrow_center + vec2(0.0, 0.5), 3.0, 1.7, menu_color, true);
     } else {
-        paint_vector_triangle(p, pos2(sep_x + arrow_w * 0.5, rect.center().y + 0.5), 3.2, 2.2, text_color, true);
+        paint_vector_triangle(&menu_painter, arrow_center + vec2(0.0, 0.5), 3.2, 2.2, menu_color, true);
     }
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
 
@@ -3273,13 +3363,13 @@ pub(in crate::ui) fn prism_progress_bar(
         }
     } else {
         let radius = if let Some(radius) = track_style.radius {
-            f32::from(radius)
+            radius
         } else if matches!(theme.id.as_str(), "windows" | "windows9x") {
-            1.0
+            CornerRadius::same(1)
         } else if theme.id == "windowsvista" {
-            2.0
+            CornerRadius::same(2)
         } else {
-            3.0
+            CornerRadius::same(3)
         };
         let border = track_style.stroke(Stroke::new(1.0_f32, theme.control_border_color()));
         if track_style.has_gradient() {
@@ -3291,7 +3381,7 @@ pub(in crate::ui) fn prism_progress_bar(
 
         let inset = border.width.min(rect.width().min(rect.height()) * 0.5);
         let inner_rect = rect.shrink(inset);
-        let inner_radius = chunk_style.radius.map(f32::from).unwrap_or((radius - inset).max(0.0));
+        let inner_radius = chunk_style.radius.unwrap_or(radius - inset.round() as u8);
 
         if let Some((current, total)) = determinate {
             let frac = (current as f64 / total as f64).clamp(0.0, 1.0) as f32;

@@ -1,0 +1,29 @@
+name: Verify FreeBSD build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and verify the offline launch path on FreeBSD
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
+        with:
+          release: '14.4'
+          arch: x86_64
+          copyback: 'false'
+          prepare: pkg install -y rust pkgconf libX11 libXcursor libXi libXrandr libxkbcommon wayland
+          run: |
+            set -eu
+            cargo check --locked --all-targets
+            cargo test --locked bsd_launch_
+            cargo test --locked offline_launch_passes_exact_classpath_and_quick_play_argv -- --ignored
+            cargo build --locked
+            target/debug/PrismLauncher-Rust --version

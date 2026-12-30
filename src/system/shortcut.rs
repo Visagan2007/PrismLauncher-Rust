@@ -21,8 +21,8 @@ pub(crate) enum Destination {
 pub(crate) fn extension() -> &'static str {
     match std::env::consts::OS {
         "macos" => "app",
-        "linux" => "desktop",
         "windows" => "lnk",
+        _ if cfg!(unix) => "desktop",
         _ => "sh",
     }
 }
@@ -79,7 +79,7 @@ pub(crate) fn destination_folder(destination: Destination) -> Option<PathBuf> {
             Destination::Applications => home.join("Applications/Prism Launcher (Rust) Instances"),
         })
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         if std::env::var_os("FLATPAK_ID").is_some() {
             return None;
@@ -94,7 +94,7 @@ pub(crate) fn destination_folder(destination: Destination) -> Option<PathBuf> {
                 .join("applications"),
         })
     }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = destination;
         None
@@ -117,10 +117,10 @@ pub(crate) fn create_with_options(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = (&executable, &root, &args, parent);
-        bail!("Instance shortcut creation is available on macOS, Linux, and Windows");
+        anyhow::bail!("Instance shortcut creation is unavailable on this platform");
     }
 
     #[cfg(target_os = "macos")]
@@ -133,7 +133,7 @@ pub(crate) fn create_with_options(
         write_app_bundle(path, parent, id, options.name, options.icon, &script)
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(all(any(windows, unix), not(target_os = "macos")))]
     {
         use std::io::Write;
 
@@ -145,7 +145,7 @@ pub(crate) fn create_with_options(
             &args,
             &options,
         )?;
-        #[cfg(target_os = "linux")]
+        #[cfg(all(unix, not(target_os = "macos")))]
         let contents = desktop_install_file(
             &executable, &args, &options, std::env::var_os("APPIMAGE").as_deref(),
             std::env::var_os("FLATPAK_ID").as_deref(),
@@ -518,7 +518,7 @@ fn app_bundle_icon(path: &Path) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
 fn desktop_install_file(
     executable: &Path, args: &[&OsStr], options: &ShortcutOptions<'_>,
     appimage: Option<&OsStr>, flatpak: Option<&OsStr>,
@@ -540,7 +540,7 @@ fn desktop_install_file(
     desktop_file(executable, args, options)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
 fn desktop_file(
     executable: &Path,
     args: &[&OsStr],
@@ -573,7 +573,7 @@ fn desktop_file(
     Ok(file)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
 fn desktop_arg(value: &str) -> String {
     let mut quoted = String::from("\"");
     for ch in value.chars() {
@@ -589,7 +589,7 @@ fn desktop_arg(value: &str) -> String {
     desktop_value(&quoted)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
 fn desktop_value(value: &str) -> String {
     let mut result = String::new();
     for ch in value.chars() {

@@ -343,7 +343,7 @@ enum CopyEntry {
 fn collect_copy_entries(
     directory: &Path,
     relative: &Path,
-    excluded: Option<&regex::Regex>,
+    excluded: Option<&super::PathFilter>,
     policy: Option<&CopyPolicy>,
     entries: &mut Vec<CopyEntry>,
     ancestors: &mut Vec<PathBuf>,
@@ -406,7 +406,7 @@ fn collect_copy_entries(
 pub(super) fn copy_directory_filtered_with_progress(
     source: &Path,
     destination: &Path,
-    excluded: Option<&regex::Regex>,
+    excluded: Option<&super::PathFilter>,
     progress: Option<&Arc<TaskProgress>>,
     cancelled: &AtomicBool,
 ) -> Result<()> {
@@ -416,7 +416,7 @@ pub(super) fn copy_directory_filtered_with_progress(
 pub(super) fn copy_with_policy(
     source: &Path,
     destination: &Path,
-    excluded: Option<&regex::Regex>,
+    excluded: Option<&super::PathFilter>,
     progress: Option<&Arc<TaskProgress>>,
     cancelled: &AtomicBool,
     policy: Option<&CopyPolicy>,
@@ -511,7 +511,7 @@ pub(super) fn copy_with_policy(
     Ok(!links.is_empty())
 }
 
-pub(super) fn plain_copy_entry(metadata: &fs::Metadata) -> bool {
+pub(crate) fn plain_copy_entry(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

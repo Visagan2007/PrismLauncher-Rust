@@ -16,7 +16,7 @@ use tempfile::{NamedTempFile, TempDir};
 use crate::forge::{PreparedForge, prepare_forge_from_cache, prepare_forge_with_progress, prepare_legacy_fml_with_progress};
 use crate::instances::resources::{ResourceKind, scan_resources_with_cancel};
 use crate::instances::{
-    Instance, components::patch_jvm_arguments, is_local_jar_mod, merge_local_jar_mods,
+    Instance, is_local_jar_mod, merge_local_jar_mods,
 };
 use crate::java_detector::{JavaRuntime, discover_java_runtimes, launch_java_properties_cached};
 use crate::system::progress::TaskProgress;
@@ -29,7 +29,7 @@ use super::assets_libs::{
     reconstruct_legacy_assets, segment, select_libraries_with_patches,
 };
 use super::custom_commands::{CommandContext, CommandPhase};
-use super::loaders::{read_loader_profile, resolve_loader_profile, version_details, version_details_with_cache_policy};
+use super::loaders::{read_loader_profile, version_details_with_cache_policy};
 use super::log_format::{LogItem, LogParser};
 use super::models::{
     Argument, ArgumentValue, Arguments, Components, LaunchComponents, LaunchSettings, LaunchTarget,
@@ -41,7 +41,7 @@ use super::runtime_libraries::{RuntimeKind, RuntimeSelection, apply_runtime_libr
 use super::{DEFAULT_MINECRAFT_PORT, MAX_LOG_LINE, METADATA_LIMIT, OUTPUT_DRAIN_GRACE};
 use super::{legacy_applet, server_lookup};
 use crate::instances::components::{
-    ComponentPatchOverrides, PatchAgent, PatchJar, resolve_component_patch_overrides, strip_windows_verbatim,
+    ComponentPatchOverrides, PatchAgent, PatchJar, strip_windows_verbatim,
 };
 
 pub(super) fn is_legacy_applet(details: &VersionDetails, components: &LaunchComponents) -> bool {
@@ -75,8 +75,10 @@ pub(super) fn apply_prism_launch_metadata(details: &mut VersionDetails, componen
             has_local_libraries: false,
         });
     }
-    if components.patch_overrides.compatible_java_majors.is_empty() {
-        components.patch_overrides.compatible_java_majors = std::mem::take(&mut details.prism.java_majors);
+    for major in std::mem::take(&mut details.prism.java_majors) {
+        if !components.patch_overrides.compatible_java_majors.contains(&major) {
+            components.patch_overrides.compatible_java_majors.push(major);
+        }
     }
     if components.patch_overrides.applet_class.is_none() {
         components.patch_overrides.applet_class = details.prism.applet_class.take();
@@ -87,30 +89,46 @@ pub(super) fn apply_prism_launch_metadata(details: &mut VersionDetails, componen
     components.extra_jvm_args = base_jvm_args;
 }
 
-fn apply_local_version_properties(details: &mut VersionDetails, components: &LaunchComponents) -> Result<()> {
+fn apply_local_version_properties(
+    details: &mut VersionDetails,
+    components: &LaunchComponents,
+    resolve_assets: impl FnOnce(&str) -> Result<super::models::AssetIndexDownload>,
+) -> Result<()> {
     if let Some(kind) = &components.patch_overrides.minecraft_type {
         details.kind.clone_from(kind);
     }
     if let Some(assets) = &components.patch_overrides.assets {
-        details.asset_index = serde_json::from_value(assets.clone())
-            .context("Read the Minecraft asset index from the local component patch")?;
+        details.asset_index = if assets.get("url").is_none() {
+            let id = assets["id"].as_str().context("Missing legacy asset index ID")?;
+            if id == details.asset_index.id {
+                return Ok(());
+            }
+            resolve_assets(id)?
+        } else {
+            serde_json::from_value(assets.clone())
+                .context("Read the Minecraft asset index from the local component patch")?
+        };
     }
     Ok(())
 }
 
-fn resolve_instance_profile(
+pub(super) fn resolve_instance_profile(
     client: &reqwest::blocking::Client, root: &Path, instance: &Instance,
     cancelled: &AtomicBool, cache_only: bool,
 ) -> Result<(VersionDetails, LaunchComponents)> {
-    let mut components = launch_components(instance)?;
     let metadata = version_details_with_cache_policy(client, root, &instance.version, cancelled, cache_only);
     let mut details = if cache_only {
         metadata.context("Launch online to cache the required Minecraft metadata")?
     } else {
         metadata?
     };
+    let mut components = super::component_profile::resolve_launch_components(
+        instance, root, &mut details, cancelled, cache_only,
+    )?;
     apply_prism_launch_metadata(&mut details, &mut components);
-    apply_local_version_properties(&mut details, &components)?;
+    apply_local_version_properties(&mut details, &components, |alias| {
+        super::loaders::resolve_legacy_asset_index(client, root, &instance.version, alias, cancelled, cache_only)
+    })?;
     Ok((details, components))
 }
 
@@ -154,8 +172,10 @@ fn prepare_loader_profile(
                     prepare_forge_with_progress(forge, version, &details.id, &libraries, base_jar, cancelled, workers, progress)?
                 });
             } else {
-                let read_profile = if details.prism.resolved { resolve_loader_profile } else { read_loader_profile };
-                loader_profile = Some(read_profile(client, root, *loader, &details.id, version, cancelled, cache_only)?);
+                loader_profile = Some(match details.prism.loader.take() {
+                    Some(profile) => profile,
+                    None => read_loader_profile(client, root, *loader, &details.id, version, cancelled, cache_only)?,
+                });
             }
         }
     }
@@ -370,11 +390,12 @@ pub(super) fn effective_launch_environment(settings: &LaunchSettings) -> BTreeMa
 }
 
 pub(crate) fn supports_world_join(root: &Path, instance: &Instance) -> Result<bool> {
-    let mut details = version_details(&download_client()?, root, &instance.version, &AtomicBool::new(false))?;
-    let mut traits = resolve_component_patch_overrides(instance)?.traits;
-    traits.append(&mut details.prism.traits);
+    let (details, components) = resolve_instance_profile(
+        &download_client()?, root, instance, &AtomicBool::new(false), false,
+    )?;
+    let traits = components.patch_overrides.traits;
     let platform = Platform {
-        name: platform_name()?,
+        name: platform_name(std::env::consts::OS)?,
         arch: std::env::consts::ARCH.into(),
         version: String::new(),
     };
@@ -409,7 +430,7 @@ pub(crate) fn download_instance_files_with_progress(
     let game_dir = strip_windows_verbatim(game_dir.canonicalize().context("Open Minecraft folder")?);
     let client = download_client()?;
     let platform = Platform {
-        name: platform_name()?,
+        name: platform_name(std::env::consts::OS)?,
         arch: std::env::consts::ARCH.into(),
         version: String::new(),
     };
@@ -695,11 +716,14 @@ pub(super) fn launch_with_java_discovery(
         }
         Ok(())
     };
+    let report_preparing = |message: String| {
+        game_state(GameProcessState::Preparing(message.clone()));
+        emit(message);
+    };
     let preparing = |message: String| {
         let message = redact(&message);
         set_phase_status(progress, message.replace('…', "..."));
-        game_state(GameProcessState::Preparing(message.clone()));
-        emit(message);
+        report_preparing(message);
     };
     let stage = |message: String| {
         preparing(message);
@@ -963,9 +987,11 @@ pub(super) fn launch_with_java_discovery(
             let index = if let Some(offline) = offline {
                 read_cached_assets(&details.asset_index, &assets, offline, cancelled)?
             } else {
+                // The download job owns the dialog counters. A periodic console
+                // update must not reset them as if a new launch phase had begun.
                 Some(install_assets_with_progress(
                     &client, &details.asset_index, &assets, cancelled,
-                    settings.download_workers, asset_progress(&preparing), progress,
+                    settings.download_workers, asset_progress(&report_preparing), progress,
                 )?)
             };
             let log_arg = install_log_configuration_with_progress(
@@ -1410,7 +1436,20 @@ pub(crate) fn validate_launch_profile(instance: &Instance) -> Result<()> {
     launch_components(instance).map(|_| ())
 }
 
-pub(super) fn launch_components(instance: &Instance) -> Result<LaunchComponents> {
+pub(crate) fn launch_components(instance: &Instance) -> Result<LaunchComponents> {
+    // UI validation must never contact a metadata server.
+    launch_components_with(instance, |_, _| Ok(None))
+}
+
+pub(super) fn launch_components_with(
+    instance: &Instance,
+    mut fetch: impl FnMut(&str, &str) -> Result<Option<serde_json::Value>>,
+) -> Result<LaunchComponents> {
+    use crate::instances::components::{
+        PatchJvmArguments, apply_component_patch, enabled_component_patch, is_local_agent_uid,
+    };
+    let mut patch_jvm = PatchJvmArguments::default();
+    let mut patch_overrides = ComponentPatchOverrides::default();
     let pack: Components = read_json_file(&instance.path.join("mmc-pack.json"), METADATA_LIMIT)
         .context("Read instance components")?;
     let mut selected = None;
@@ -1418,19 +1457,64 @@ pub(super) fn launch_components(instance: &Instance) -> Result<LaunchComponents>
     let mut runtime_libraries = Vec::<RuntimeSelection>::new();
     let mut mappings_present = false;
     let mut minecraft_present = false;
+    let mut active_versions = BTreeMap::new();
+    let mut extension_requirements = Vec::new();
     for component in pack.components {
-        if let Some(kind) = RuntimeKind::from_uid(&component.uid) {
+        let uid = component.uid.as_str();
+        let mut patch = if component.disabled { None } else { enabled_component_patch(instance, uid)? };
+        let kind = RuntimeKind::from_uid(uid);
+        let loader = MinecraftLoader::from_uid(uid);
+        if !component.disabled && patch.is_none() && kind.is_none()
+            && uid != "net.minecraft.java"
+            && !is_local_jar_mod(uid) && !is_local_agent_uid(uid)
+        {
+            let version = component.version.as_deref().filter(|version| !version.is_empty())
+                .or(component.cached_version.as_deref())
+                .or_else(|| (uid == "net.minecraft").then_some(instance.version.as_str()))
+                .filter(|value| !value.is_empty())
+                .with_context(|| format!("Component {uid} has no selected version"))?;
+            segment(version)?;
+            patch = fetch(uid, version).with_context(|| format!("Resolve component {uid} {version}"))?;
+        }
+        if !component.disabled {
+            let active_version = patch.as_ref().and_then(|value| value["version"].as_str())
+                .filter(|version| !version.is_empty())
+                .or(component.version.as_deref())
+                .or(component.cached_version.as_deref())
+                .unwrap_or_else(|| if uid == "net.minecraft" { instance.version.as_str() } else { "" });
+            ensure!(active_versions.insert(uid.to_owned(), active_version.to_owned()).is_none(),
+                "Multiple copies of component {uid} are enabled");
+        }
+        if let Some(value) = &patch {
+            if !matches!(loader, Some(MinecraftLoader::LiteLoader))
+                && let Some(requires) = value.get("requires")
+            {
+                let requirements: Vec<crate::meta::MetaRequirement> = serde_json::from_value(requires.clone())
+                    .with_context(|| format!("Invalid requirements in component {uid}"))?;
+                for requirement in requirements {
+                    if requirement.uid == "net.minecraft" {
+                        if let Some(version) = requirement.exact() {
+                            ensure!(version == instance.version,
+                                "Component {uid} requires Minecraft {version}, found {}", instance.version);
+                        }
+                    } else if uid != "net.minecraft" && loader.is_none() && kind.is_none() {
+                        extension_requirements.push((uid.to_owned(), requirement));
+                    }
+                }
+            }
+            apply_component_patch(instance, uid, value, &mut patch_overrides, &mut patch_jvm)
+                .with_context(|| format!("Apply component {uid}"))?;
+        }
+        if let Some(kind) = kind {
             ensure!(
                 !runtime_libraries.iter().any(|selection| selection.kind == kind),
                 "The instance has multiple {} components",
                 component.uid
             );
             mappings_present |= !kind.is_lwjgl() && !component.disabled;
-            let has_local_libraries = crate::instances::components::read_component_patch(
-                &instance.path.join("patches"),
-                &component.uid,
-            )
-            .is_some_and(|patch| patch["libraries"].is_array());
+            let has_local_libraries = patch.as_ref().is_some_and(|patch| {
+                patch["libraries"].is_array() || patch["+libraries"].is_array()
+            });
             runtime_libraries.push(RuntimeSelection {
                 kind,
                 version: component.version.or(component.cached_version),
@@ -1451,23 +1535,13 @@ pub(super) fn launch_components(instance: &Instance) -> Result<LaunchComponents>
             "net.minecraft.java" => {}
             uid if is_local_jar_mod(uid) => {}
             uid => {
-                let Some(loader) = MinecraftLoader::from_uid(uid) else {
-                    if crate::instances::components::is_local_agent_uid(uid)
-                        || is_custom_optional_uid(uid, &instance.path)
-                    {
-                        continue;
-                    }
-                    bail!("Launching the component {uid} is unsupported");
-                };
+                let Some(loader) = loader else { continue };
                 let version = component
                     .version
                     .with_context(|| format!("{} has no selected version", loader.name()))?;
                 segment(&version)?;
                 if matches!(loader, MinecraftLoader::LiteLoader) {
                     ensure!(lite_loader.is_none(), "Enable only one LiteLoader component");
-                    let patch = crate::instances::components::read_component_patch(
-                        &instance.path.join("patches"), uid,
-                    );
                     let coordinate = format!("com.mumfrey:liteloader:{version}");
                     let local_patch = patch.as_ref().filter(|patch| {
                         patch["libraries"].as_array().is_some_and(|libraries| {
@@ -1495,6 +1569,14 @@ pub(super) fn launch_components(instance: &Instance) -> Result<LaunchComponents>
             }
         }
     }
+    for (owner, requirement) in extension_requirements {
+        let actual = active_versions.get(&requirement.uid).with_context(|| {
+            format!("Component {owner} requires an enabled {} component", requirement.uid)
+        })?;
+        if let Some(version) = requirement.exact() {
+            ensure!(version == actual, "Component {owner} requires {} {version}, found {actual}", requirement.uid);
+        }
+    }
     ensure!(minecraft_present, "Enable a Minecraft component in Edit → Version");
     ensure!(
         lite_loader.is_none() || selected.as_ref().is_none_or(|(loader, _)|
@@ -1505,8 +1587,6 @@ pub(super) fn launch_components(instance: &Instance) -> Result<LaunchComponents>
         !mappings_present || selected.is_some() || lite_loader.is_some(),
         "The instance needs a mod loader for its mappings"
     );
-    let patch_jvm = patch_jvm_arguments(instance)?;
-    let patch_overrides = resolve_component_patch_overrides(instance)?;
     Ok(LaunchComponents {
         loader: selected,
         lite_loader,
@@ -1515,11 +1595,6 @@ pub(super) fn launch_components(instance: &Instance) -> Result<LaunchComponents>
         agents: patch_jvm.agents,
         patch_overrides,
     })
-}
-
-fn is_custom_optional_uid(uid: &str, instance_path: &Path) -> bool {
-    !matches!(uid, "net.minecraft" | "org.lwjgl3" | "org.lwjgl")
-        && instance_path.join("patches").join(format!("{uid}.json")).is_file()
 }
 
 const MINECRAFT_MAIN_CLASS: &str = "net.minecraft.client.main.Main";
@@ -1826,7 +1901,7 @@ fn inspect_java(java: &Path, required: u32, cancelled: &AtomicBool, cache_dir: O
         automatic: false,
         executable: java.to_path_buf(),
         platform: Platform {
-            name: platform_name()?,
+            name: platform_name(std::env::consts::OS)?,
             arch: properties.arch,
             version: properties.os_version,
         },
@@ -1869,11 +1944,10 @@ pub(super) fn java_compatibility_warning_for_majors(
     )))
 }
 
-fn platform_name() -> Result<&'static str> {
-    match std::env::consts::OS {
+pub(super) fn platform_name(os: &'static str) -> Result<&'static str> {
+    match os {
         "macos" => Ok("osx"),
-        "windows" => Ok("windows"),
-        "linux" => Ok("linux"),
+        "windows" | "linux" | "freebsd" | "openbsd" => Ok(os),
         other => bail!("Minecraft download rules are unavailable for {other}"),
     }
 }

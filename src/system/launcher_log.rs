@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -71,6 +71,33 @@ struct LauncherLogger {
     rules: Vec<Rule>,
 }
 
+impl LauncherLogger {
+    fn log_to(&self, record: &Record<'_>, mut console: impl Write, ansi: bool) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let category = record.target().strip_prefix(TARGET_PREFIX).unwrap_or(record.target());
+        let message = record.args().to_string().replace(['\r', '\n'], " ");
+        let level = record.level();
+        let now = jiff::ZonedDateTime::now();
+        let timestamp = now.strftime("%Y-%m-%d %H:%M:%S%.3f");
+        if let Ok(mut file) = self.file.lock() {
+            let _ = writeln!(file, "{timestamp} [{level}] [{category}] {message}");
+        }
+        if ansi {
+            let color = match level {
+                Level::Error => 31,
+                Level::Warn => 33,
+                Level::Info => 34,
+                Level::Debug | Level::Trace => 32,
+            };
+            let _ = writeln!(console, "{timestamp} \x1b[1;{color}m[{level}]\x1b[0m [{category}] {message}");
+        } else {
+            let _ = writeln!(console, "{timestamp} [{level}] [{category}] {message}");
+        }
+    }
+}
+
 impl Log for LauncherLogger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         let Some(category) = metadata.target().strip_prefix(TARGET_PREFIX) else {
@@ -85,23 +112,9 @@ impl Log for LauncherLogger {
     }
 
     fn log(&self, record: &Record<'_>) {
-        if !self.enabled(record.metadata()) {
-            return;
-        }
-        if let Ok(mut file) = self.file.lock() {
-            let now = jiff::ZonedDateTime::now();
-            let timestamp = now.strftime("%Y-%m-%d %H:%M:%S%.3f");
-            let category = record
-                .target()
-                .strip_prefix(TARGET_PREFIX)
-                .unwrap_or(record.target());
-            let message = record.args().to_string().replace(['\r', '\n'], " ");
-            let _ = writeln!(
-                file,
-                "{timestamp} [{}] [{category}] {message}",
-                record.level()
-            );
-        }
+        let mut stderr = io::stderr();
+        let ansi = stderr.is_terminal();
+        self.log_to(record, &mut stderr, ansi);
     }
 
     fn flush(&self) {
@@ -155,6 +168,38 @@ pub(crate) fn job_result<T>(job: &str, result: &anyhow::Result<T>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launcher_log_mirrors_filtered_messages_and_keeps_ansi_out_of_files() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let logger = LauncherLogger {
+            file: Mutex::new(open_rotated_log(root.path())?),
+            rules: parse_rules("[Rules]\njobs.info=false"),
+        };
+        let mut console = Vec::new();
+        let write = |console: &mut Vec<u8>, level, ansi| {
+            logger.log_to(
+                &Record::builder()
+                    .target("launcher::jobs")
+                    .level(level)
+                    .args(format_args!("Job\nfinished"))
+                    .build(),
+                console,
+                ansi,
+            );
+        };
+        write(&mut console, Level::Info, false);
+        assert!(console.is_empty());
+        write(&mut console, Level::Warn, false);
+        let path = log_path(root.path(), 0);
+        assert_eq!(fs::read(&path)?, console);
+        assert!(std::str::from_utf8(&console)?.ends_with("[WARN] [jobs] Job finished\n"));
+        console.clear();
+        write(&mut console, Level::Error, true);
+        assert!(std::str::from_utf8(&console)?.contains("\x1b[1;31m[ERROR]\x1b[0m"));
+        assert!(!fs::read_to_string(path)?.contains('\x1b'));
+        Ok(())
+    }
 
     #[test]
     fn launcher_log_retains_the_last_five_startups() -> anyhow::Result<()> {

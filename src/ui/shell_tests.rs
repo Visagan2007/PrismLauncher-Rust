@@ -1542,6 +1542,44 @@ fn custom_page_renders_dual_version_select_widgets_with_aligned_rows_and_full_vi
 }
 
 #[test]
+fn gamescope_toolbar_close_sends_a_viewport_close_command() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, Store::new(root.path().to_owned())?);
+    let mut render = |gamescope, events| {
+        launcher.gamescope = gamescope;
+        ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 500.0))),
+            events,
+            ..Default::default()
+        }, |ctx| {
+            egui::TopBottomPanel::top("tb").show(ctx, |ui| launcher.toolbars(ui));
+        })
+    };
+    let close_position = |output: &egui::FullOutput| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == "Close Window" => {
+                Some(text.pos + text.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+    };
+    assert!(close_position(&render(false, vec![])).is_none());
+    let pos = close_position(&render(true, vec![])).context("Missing Gamescope close button")?;
+    let click = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let _ = render(true, vec![egui::Event::PointerMoved(pos), click(true)]);
+    let result = render(true, vec![click(false)]);
+    assert!(result.viewport_output[&egui::ViewportId::ROOT].commands.iter()
+        .any(|cmd| matches!(cmd, egui::ViewportCommand::Close)));
+    Ok(())
+}
+
+#[test]
 fn toolbar_folders_dropdown_matches_compact_upstream_menu_metrics() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Store::new(root.path().to_owned())?;

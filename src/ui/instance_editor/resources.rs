@@ -309,7 +309,7 @@ impl ResourcesPageState {
         };
         let mut visible_indices: Vec<usize> = if self.search_text.is_empty() {
             (0..entries_ref.len()).collect()
-        } else if let Ok(filter) = regex::RegexBuilder::new(&self.search_text).case_insensitive(true).build() {
+        } else if let Ok(filter) = crate::instances::PathFilter::new(&self.search_text) {
             entries_ref.iter().enumerate()
                 .filter(|(_, entry)| entry.matches_filter(kind, &filter))
                 .map(|(idx, _)| idx).collect()
@@ -3522,8 +3522,8 @@ mod tests {
             format_column_value(&entries[0], kind, ResourceColumn::Version, &HashMap::new()),
             "Unknown"
         );
-        for query in ["^15$", "^1\\.20\\.1$", "^custom textures$"] {
-            let filter = regex::RegexBuilder::new(query).case_insensitive(true).build()?;
+        for query in ["^15$", "^1\\.20\\.1$", "^custom textures$", r"(?<=custom )textures$", r"^(1)\.20\.\1$"] {
+            let filter = crate::instances::PathFilter::new(query)?;
             assert!(entries[0].matches_filter(kind, &filter), "{query}");
         }
         Ok(())

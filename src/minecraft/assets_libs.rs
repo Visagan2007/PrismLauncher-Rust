@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 use md5::Md5;
 use regex::Regex;
 use reqwest::Url;
-use reqwest::blocking::{Client, Response};
+use reqwest::blocking::{Client, ClientBuilder, Response};
 use reqwest::redirect::Policy;
 use sha1::digest::Output;
 use sha1::{Digest, Sha1};
@@ -35,14 +35,21 @@ use super::models::{
 use super::offline::OfflineFiles;
 use super::{DOWNLOAD_ATTEMPTS, MAVEN_LIBRARY_LIMIT, METADATA_LIMIT, NATIVE_FILE_LIMIT};
 
+fn minecraft_download_builder() -> Result<ClientBuilder> {
+    // Concurrent assets share one HTTP/2 connection. Leave enough receive
+    // credit for multi-megabyte files while window updates are in flight.
+    Ok(http::download_client_builder()?
+        .http2_initial_connection_window_size(32 * 1024 * 1024)
+        .http2_initial_stream_window_size(8 * 1024 * 1024))
+}
+
 pub(super) fn download_client() -> Result<Client> {
     static CLIENT: DynamicClientCache = DynamicClientCache::new();
     CLIENT
         .get_or_init(|| {
+            let builder = minecraft_download_builder()?;
             #[cfg(not(test))]
-            let builder = http::download_client_builder()?.https_only(true);
-            #[cfg(test)]
-            let builder = http::download_client_builder()?;
+            let builder = builder.https_only(true);
             builder
                 .redirect(Policy::custom(|attempt| {
                     let scoped_redirect = attempt.previous().first().is_some_and(|origin| {
@@ -908,14 +915,29 @@ type NativeArchiveHandler<'a> = dyn FnMut(&Path, &[String]) -> Result<()> + 'a;
 pub(super) enum LaunchLibrary<'a> {
     Mojang(&'a Library),
     Loader(&'a MavenLibrary),
-    Prepared(&'a Path),
-    Local(&'a Path),
+    Prepared { name: &'a str, path: &'a Path },
+    Local { name: &'a str, path: &'a Path },
 }
 
 pub(super) enum PatchLibrary {
     Mojang(Library),
     Loader(MavenLibrary),
     Local { name: String, path: PathBuf, rules: Option<Vec<super::models::Rule>> },
+}
+
+impl PatchLibrary {
+    fn applies_to(&self, platform: &Platform) -> Result<bool> {
+        let (name, rules) = match self {
+            Self::Mojang(library) if !library.natives.is_empty() => {
+                // These archives declare their OS classifiers separately.
+                return allowed(library.rules.as_deref(), platform);
+            }
+            Self::Mojang(library) => (&library.name, &library.rules),
+            Self::Loader(library) => (&library.name, &library.rules),
+            Self::Local { name, rules, .. } => (name, rules),
+        };
+        Ok(allowed(rules.as_deref(), platform)? && native_artifact_matches(name, platform))
+    }
 }
 
 pub(super) fn parse_patch_libraries(
@@ -966,13 +988,11 @@ pub(super) fn install_patch_libraries_with_progress(
         let mut paths = Vec::new();
         for lib in libraries {
             check_cancelled(cancelled)?;
+            if !lib.applies_to(platform)? {
+                continue;
+            }
             match lib {
                 PatchLibrary::Mojang(library) => {
-                    if !allowed(library.rules.as_deref(), platform)?
-                        || (library.natives.is_empty() && !native_artifact_matches(&library.name, platform))
-                    {
-                        continue;
-                    }
                     if let Some(artifact) = &library.downloads.artifact {
                         let path = destination.join(relative(&artifact.path)?);
                         download(client, &artifact.file, &path, cancelled)?;
@@ -990,19 +1010,14 @@ pub(super) fn install_patch_libraries_with_progress(
                     }
                 }
                 PatchLibrary::Loader(library) => {
-                    if !allowed(library.rules.as_deref(), platform)? {
-                        continue;
-                    }
                     let coordinate = MavenCoordinate::parse(&library.name)?;
                     let path = loader_library_path(&coordinate, destination);
                     install_loader_library(client, library, &coordinate, &path, cancelled)?;
                     paths.push(path);
                 }
-                PatchLibrary::Local { path, rules, .. } => {
-                    if allowed(rules.as_deref(), platform)? {
-                        require_local_library(path, None)?;
-                        paths.push(path.clone());
-                    }
+                PatchLibrary::Local { path, .. } => {
+                    require_local_library(path, None)?;
+                    paths.push(path.clone());
                 }
             }
         }
@@ -1016,13 +1031,11 @@ pub(super) fn install_patch_libraries_with_progress(
     let mut unique_destinations = true;
     for lib in libraries {
         check_cancelled(cancelled)?;
+        if !lib.applies_to(platform)? {
+            continue;
+        }
         match lib {
             PatchLibrary::Mojang(library) => {
-                if !allowed(library.rules.as_deref(), platform)?
-                    || (library.natives.is_empty() && !native_artifact_matches(&library.name, platform))
-                {
-                    continue;
-                }
                 if let Some(artifact) = &library.downloads.artifact {
                     let path = destination.join(relative(&artifact.path)?);
                     unique_destinations &= dest_keys.insert(path.to_string_lossy().to_lowercase());
@@ -1047,9 +1060,6 @@ pub(super) fn install_patch_libraries_with_progress(
                 }
             }
             PatchLibrary::Loader(library) => {
-                if !allowed(library.rules.as_deref(), platform)? {
-                    continue;
-                }
                 let coordinate = MavenCoordinate::parse(&library.name)?;
                 let path = loader_library_path(&coordinate, destination);
                 unique_destinations &= dest_keys.insert(path.to_string_lossy().to_lowercase());
@@ -1058,11 +1068,9 @@ pub(super) fn install_patch_libraries_with_progress(
                 }
                 paths.push(path);
             }
-            PatchLibrary::Local { path, rules, .. } => {
-                if allowed(rules.as_deref(), platform)? {
-                    require_local_library(path, offline)?;
-                    paths.push(path.clone());
-                }
+            PatchLibrary::Local { path, .. } => {
+                require_local_library(path, offline)?;
+                paths.push(path.clone());
             }
         }
     }
@@ -1402,7 +1410,7 @@ pub(super) fn select_libraries_with_patches<'a>(
     }
     if let Some(profile) = loader {
         for library in &profile.libraries {
-            if allowed(library.rules.as_deref(), platform)? {
+            if allowed(library.rules.as_deref(), platform)? && native_artifact_matches(&library.name, platform) {
                 candidates.push((
                     library.name.as_str(),
                     LibraryKind::Regular,
@@ -1412,22 +1420,20 @@ pub(super) fn select_libraries_with_patches<'a>(
         }
     }
     if let Some(profile) = forge {
-        candidates.extend(profile.classpath.iter().map(|(name, path)| {
-            (
-                name.as_str(),
-                LibraryKind::Regular,
-                LaunchLibrary::Prepared(path),
-            )
-        }));
+        for (name, path) in &profile.classpath {
+            if native_artifact_matches(name, platform) {
+                candidates.push((name.as_str(), LibraryKind::Regular, LaunchLibrary::Prepared { name, path }));
+            }
+        }
     }
     for patch in patches {
         match patch {
             PatchLibrary::Mojang(library) => add_mojang(library, &mut candidates)?,
-            PatchLibrary::Loader(library) if allowed(library.rules.as_deref(), platform)? => {
+            PatchLibrary::Loader(library) if patch.applies_to(platform)? => {
                 candidates.push((library.name.as_str(), LibraryKind::Regular, LaunchLibrary::Loader(library)));
             }
-            PatchLibrary::Local { name, path, rules } if allowed(rules.as_deref(), platform)? => {
-                candidates.push((name.as_str(), LibraryKind::Regular, LaunchLibrary::Local(path)));
+            PatchLibrary::Local { name, path, .. } if patch.applies_to(platform)? => {
+                candidates.push((name.as_str(), LibraryKind::Regular, LaunchLibrary::Local { name, path }));
             }
             _ => {}
         }
@@ -1547,9 +1553,12 @@ fn install_libraries_with_retry_limit(
                 transfers.push((path.clone(), Payload::Loader(library, coordinate)));
                 path
             }
-            LaunchLibrary::Prepared(path) => path.to_path_buf(),
-            LaunchLibrary::Local(path) => {
-                require_local_library(path, offline)?;
+            LaunchLibrary::Prepared { name, path } | LaunchLibrary::Local { name, path } => {
+                if matches!(library, LaunchLibrary::Local { .. }) {
+                    require_local_library(path, offline)?;
+                }
+                has_lwjgl |= is_lwjgl(name);
+                has_lwjgl_native |= is_lwjgl_native(name);
                 path.to_path_buf()
             }
         };
@@ -1825,12 +1834,32 @@ pub(super) fn install_assets_with_progress(
     )
 }
 
+// OneSix profiles predating assetIndex supplied only the index ID. The
+// legacy index URL embeds its SHA-1 but the old format has no byte count.
+pub(super) fn legacy_asset_descriptor(id: &str) -> Result<AssetIndexDownload> {
+    ensure!(id == "legacy", "No verified asset index is available for {id}");
+    let sha1 = "c0fd82e8ce9fbc93119e40d96d5a4e62cfa3f729";
+    Ok(AssetIndexDownload {
+        id: id.to_owned(),
+        file: Download {
+            sha1: sha1.to_owned(),
+            size: 0,
+            url: format!("https://piston-meta.mojang.com/mc/assets/legacy/{sha1}/legacy.json"),
+        },
+    })
+}
+
 pub(super) fn read_cached_assets(
     source: &AssetIndexDownload, assets: &Path, offline: &OfflineFiles, cancelled: &AtomicBool,
 ) -> Result<Option<AssetIndex>> {
     let id = segment(&source.id)?;
     let index_path = assets.join("indexes").join(format!("{id}.json"));
-    if !offline.check(&index_path, has_verified_download(&index_path, &source.file, cancelled)?) {
+    let valid = if source.file.size == 0 {
+        has_verified_sha1(&index_path, &source.file.sha1, None, METADATA_LIMIT, cancelled)?
+    } else {
+        has_verified_download(&index_path, &source.file, cancelled)?
+    };
+    if !offline.check(&index_path, valid) {
         return Ok(None);
     }
     let index: AssetIndex = read_json_file(&index_path, METADATA_LIMIT).context("Read cached Minecraft asset index")?;
@@ -1866,16 +1895,21 @@ fn install_assets_with_resource_base_and_progress(
         p.set_details("");
         p.set_progress(0, None);
     }
-    download_with_retry_limit(
-        client,
-        &source.file,
-        &index_path,
-        cancelled,
-        task_progress,
-        "Asset index",
-        retry_limit,
-    )
-    .context("Download Minecraft asset index")?;
+    if source.file.size == 0 {
+        verified_download(client, &source.file.url, &source.file.sha1, None, METADATA_LIMIT, &index_path, cancelled)
+            .context("Download legacy Minecraft asset index")?;
+    } else {
+        download_with_retry_limit(
+            client,
+            &source.file,
+            &index_path,
+            cancelled,
+            task_progress,
+            "Asset index",
+            retry_limit,
+        )
+        .context("Download Minecraft asset index")?;
+    }
     let index: AssetIndex =
         read_json_file(&index_path, METADATA_LIMIT).context("Read Minecraft asset index")?;
     let objects = assets.join("objects");
@@ -1914,7 +1948,7 @@ fn install_assets_with_resource_base_and_progress(
             let mirror = use_mirror.then_some(&base);
             let mirror_client = mirror.map(|base| {
                 let base = base.clone();
-                download_servers::client(http::download_client_builder()?, move |url| download_servers::serves(&base, url))
+                download_servers::client(minecraft_download_builder()?, move |url| download_servers::serves(&base, url))
             }).transpose()?;
             let client = mirror_client.as_ref().unwrap_or(client);
             let mut options = DownloadJobOptions::new("Game assets", true);
@@ -1924,7 +1958,7 @@ fn install_assets_with_resource_base_and_progress(
             } else {
                 http::configured_concurrent_downloads()
             };
-            let (tx, rx) = std::sync::mpsc::channel::<usize>();
+            let (tx, rx) = std::sync::mpsc::channel();
             let pending_ref = &pending;
             let total_unique = unique.len();
             if cached_count > 0 {
@@ -1932,7 +1966,6 @@ fn install_assets_with_resource_base_and_progress(
             }
             let job_result = std::thread::scope(|scope| {
                 let job = scope.spawn(move || {
-                    let completed_count = std::sync::atomic::AtomicUsize::new(cached_count);
                     let result = http::run_download_job(
                         pending_ref,
                         options,
@@ -1954,18 +1987,15 @@ fn install_assets_with_resource_base_and_progress(
                                 Some(step),
                                 mirror,
                             )?;
-                            let done = completed_count
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                                + 1;
-                            let _ = tx.send(done);
+                            let _ = tx.send(());
                             Ok(())
                         },
                     );
                     drop(tx);
                     result
                 });
-                while let Ok(done) = rx.recv() {
-                    progress(done, total_unique);
+                for (index, ()) in rx.into_iter().enumerate() {
+                    progress(cached_count + index + 1, total_unique);
                 }
                 job.join()
                     .map_err(|_| anyhow::anyhow!("Asset download worker panicked"))?
@@ -2180,6 +2210,73 @@ mod tests {
         drop(coordinate);
         library.absolute_url = Some("https://files.prismlauncher.org/untrusted/custom-bundle.zip".into());
         assert!(resolve_loader_url(&library, &MavenCoordinate::parse(&library.name)?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bsd_launch_requires_matching_natives_even_with_loader_and_local_overrides() -> Result<()> {
+        let platform = Platform { name: "freebsd", arch: "amd64".into(), version: String::new() };
+        let root = tempfile::tempdir()?;
+        let client = download_client()?;
+        let cancelled = AtomicBool::new(false);
+        let profile: LoaderProfile = serde_json::from_value(serde_json::json!({
+            "inheritsFrom":"fixture", "mainClass":"fixture.Game", "libraries":[
+                {"name":"org.lwjgl:lwjgl:3:natives-linux"}
+            ]
+        }))?;
+        let patches = parse_patch_libraries(&[
+            serde_json::json!({"name":"org.lwjgl:lwjgl:3", "MMC-hint":"local", "MMC-filename":"core.jar"}),
+            serde_json::json!({"name":"org.lwjgl:lwjgl:3:natives-openbsd", "MMC-hint":"local", "MMC-filename":"openbsd.jar"}),
+            serde_json::json!({"name":"org.lwjgl:lwjgl:3:natives-windows"}),
+            serde_json::json!({"name":"org.lwjgl:lwjgl:3:natives-freebsd", "MMC-hint":"local", "MMC-filename":"freebsd.jar"}),
+        ], root.path())?;
+        let core = root.path().join("core.jar");
+        let native = root.path().join("freebsd.jar");
+        fs::write(&core, b"fixture")?;
+        fs::write(&native, b"fixture")?;
+        let prepare = |entries| {
+            let selected = select_libraries_with_patches(&[], Some(&profile), None, entries, &platform)?;
+            install_libraries(&client, selected, &platform, root.path(), None, &cancelled, 1)
+        };
+        let error = prepare(&patches[..3]).expect_err("Foreign natives must not satisfy the LWJGL check");
+        assert!(error.to_string().contains("no LWJGL native library"), "{error:#}");
+        assert_eq!(prepare(&patches)?, [core, native]);
+        Ok(())
+    }
+
+    #[test]
+    fn bsd_launch_selects_only_matching_lwjgl_natives() -> Result<()> {
+        let mut profile = Vec::<Library>::new();
+        for os in ["linux", "freebsd", "openbsd"] {
+            profile.push(serde_json::from_value(serde_json::json!({
+                "name": format!("org.lwjgl:lwjgl:3:natives-{os}"),
+                "rules": [{"action":"allow", "os":{"name":os}}],
+                "downloads":{"artifact":{
+                    "path":format!("{os}.jar"), "url":format!("https://example.org/{os}.jar"),
+                    "sha1":"", "size":1
+                }}
+            }))?);
+        }
+        let legacy: Library = serde_json::from_value(serde_json::json!({
+            "name":"org.lwjgl.lwjgl:lwjgl-platform:2",
+            "natives":{"linux":"linux-only", "freebsd-x86_64":"freebsd-native", "openbsd":"openbsd-native"},
+            "downloads":{}
+        }))?;
+        for os in ["freebsd", "openbsd"] {
+            let platform = Platform {
+                name: super::super::launch::platform_name(os)?,
+                arch: "amd64".into(),
+                version: String::new(),
+            };
+            let selected = select_libraries(&profile, None, None, &platform)?;
+            let [LaunchLibrary::Mojang(active)] = selected.regular.as_slice() else {
+                bail!("Expected one {os} native artifact");
+            };
+            assert_eq!(active.name, format!("org.lwjgl:lwjgl:3:natives-{os}"));
+            assert!(!native_artifact_matches("org.lwjgl:lwjgl:3:natives-linux", &platform));
+            let declared = declared_native_classifier(&legacy, &platform).unwrap();
+            assert_eq!(declared.classifier, format!("{os}-native"));
+        }
         Ok(())
     }
 
@@ -2735,16 +2832,17 @@ mod tests {
         let stale_index = assets_dir.join("indexes/test-ok.json");
         fs::write(&stale_index, vec![b' '; index_ok_json.len()])?;
         let progress_ok = TaskProgress::noop();
-        let seen_callbacks = std::sync::Mutex::new(Vec::new());
+        let mut seen_callbacks = Vec::new();
         install_assets_with_progress(
             &client,
             &source_ok,
             &assets_dir,
             progress_ok.cancelled_flag(),
             2,
-            |done, total| seen_callbacks.lock().unwrap().push((done, total)),
+            |done, total| seen_callbacks.push((done, total)),
             Some(&progress_ok),
         )?;
+        assert_eq!(seen_callbacks, [(1, 3), (2, 3), (3, 3)]);
         assert_eq!(fs::read(&stale_index)?, index_ok_json);
         let snap_ok = progress_ok.snapshot();
         assert!(snap_ok.is_multi_step);

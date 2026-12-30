@@ -415,6 +415,8 @@ pub struct Launcher {
     native_menu: Option<NativeMenu>,
     #[cfg(windows)]
     windows_alt_menu: std::cell::OnceCell<Option<crate::system::windows_alt_menu::AltMenuListener>>,
+    #[cfg(target_os = "linux")]
+    file_drag: crate::system::linux_file_drag::FileDrag,
     #[cfg(not(target_os = "macos"))]
     menu_alt_held: bool,
     #[cfg(not(target_os = "macos"))]
@@ -526,7 +528,8 @@ pub struct Launcher {
     java_discovery: JavaDiscovery,
     managed_java_install: ManagedJavaInstall,
     settings_backup: Option<Preferences>,
-    startup_instance_path_warning: Option<String>,
+    startup_warnings: VecDeque<MessageBoxSpec>,
+    gamescope: bool,
     #[cfg(target_os = "macos")]
     pub(crate) folder_access: folder_access::FolderAccess,
     #[cfg(target_os = "macos")]
@@ -557,9 +560,7 @@ impl Launcher {
         launcher
     }
 
-    pub(crate) fn new_with_context(ctx: &Context, store: Store) -> Self {
-        let (tx, rx) = mpsc::channel();
-        let theme_registry = theme::ThemeRegistry::default();
+    fn apply_startup_theme(ctx: &Context, theme_registry: &theme::ThemeRegistry) -> theme::ResolvedTheme {
         let initial_os_dark = ctx
             .system_theme()
             .map_or_else(|| ctx.style().visuals.dark_mode, |t| t == egui::Theme::Dark);
@@ -568,6 +569,18 @@ impl Launcher {
             initial_theme.apply_to_egui_visuals(&mut style.visuals);
             Self::apply_layout_style(&initial_theme, style);
         });
+        initial_theme.store_in_ctx(ctx);
+        initial_theme
+    }
+
+    pub(crate) fn new_with_context(ctx: &Context, store: Store) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let theme_registry = theme::ThemeRegistry::default();
+        let initial_theme = Self::apply_startup_theme(ctx, &theme_registry);
+        let gamescope = std::env::var("XDG_CURRENT_DESKTOP").as_deref() == Ok("gamescope");
+        if gamescope {
+            ctx.all_styles_mut(|style| style.interaction.tooltip_delay = f32::INFINITY);
+        }
         let has_saved_prefs = Preferences::file_path(&store.root).exists();
         let (preferences, preferences_error) = match Preferences::read(&store.root) {
             Ok(preferences) => (preferences, None),
@@ -587,6 +600,8 @@ impl Launcher {
             native_menu: None,
             #[cfg(windows)]
             windows_alt_menu: std::cell::OnceCell::new(),
+            #[cfg(target_os = "linux")]
+            file_drag: Default::default(),
             #[cfg(not(target_os = "macos"))]
             menu_alt_held: false,
             #[cfg(not(target_os = "macos"))]
@@ -696,7 +711,8 @@ impl Launcher {
             java_discovery: JavaDiscovery::default(),
             managed_java_install: ManagedJavaInstall::default(),
             settings_backup: None,
-            startup_instance_path_warning: None,
+            startup_warnings: VecDeque::new(),
+            gamescope,
             #[cfg(target_os = "macos")]
             folder_access: folder_access::FolderAccess::default(),
             #[cfg(target_os = "macos")]
@@ -801,7 +817,7 @@ impl Launcher {
             (WidgetState::HOVER.with(WidgetState::PRESSED, true), &mut style.visuals.widgets.active),
             (WidgetState::OPEN, &mut style.visuals.widgets.open),
         ] {
-            visual.corner_radius = resolved.button_style(state).radius.map(CornerRadius::same).unwrap_or(radius);
+            visual.corner_radius = resolved.button_style(state).radius.unwrap_or(radius);
         }
         let defaults = egui::Spacing::default();
         let button = resolved.button_style(WidgetState::default());
@@ -2038,18 +2054,26 @@ impl Launcher {
             .and_then(|icon| image::RgbaImage::from_raw(icon.width, icon.height, icon.rgba));
         let configured_size = (window.width.clamp(1, 16_384), window.height.clamp(1, 16_384));
         settings.window_size = Some(if window.maximized {
-            #[cfg(windows)]
-            let display_size = ctx.input(|input| {
+            #[cfg(target_os = "linux")]
+            let native_wayland = crate::system::display::wayland_game_content_size(ctx);
+            #[cfg(not(target_os = "linux"))]
+            let native_wayland = None;
+            let display_size = native_wayland.or_else(|| ctx.input(|input| {
+                #[cfg(windows)]
+                let viewport = input.viewport();
+                #[cfg(not(windows))]
+                let viewport = &egui::ViewportInfo {
+                    // Wayland omits the global origin. The local screen rect
+                    // still provides the maximized client's usable dimensions.
+                    inner_rect: input.viewport().inner_rect.or_else(|| Some(input.screen_rect())),
+                    ..input.viewport().clone()
+                };
                 crate::system::display::maximized_game_content_size(
-                    input.viewport(),
+                    viewport,
                     input.pixels_per_point(),
                 )
-            })
+            }))
             .or_else(|| Self::egui_monitor_pixels(ctx));
-            #[cfg(not(windows))]
-            let display_size = ctx.input(|input| input.viewport().monitor_size)
-                .filter(|size| size.is_finite() && size.x > 0.0 && size.y > 0.0)
-                .map(|size| (size.x.round() as u32, size.y.round() as u32));
             display_size.map_or(configured_size, |(width, height)| {
                 (width.clamp(1, 16_384), height.clamp(1, 16_384))
             })
@@ -3769,7 +3793,7 @@ impl Launcher {
         let styled = self.active_theme.widget(&["QMenu"], Some("item"), state.with(WidgetState::HOVER, resp.hovered())
             .with(WidgetState::SELECTED, enabled && resp.hovered()));
         if let Some(fill) = styled.background {
-            ui.painter().rect(rect, styled.radius.unwrap_or(2), fill, styled.stroke(Stroke::NONE), egui::StrokeKind::Inside);
+            ui.painter().rect(rect, styled.radius.unwrap_or(CornerRadius::same(2)), fill, styled.stroke(Stroke::NONE), egui::StrokeKind::Inside);
         } else if enabled && resp.hovered() {
             ui.painter().rect_filled(rect, 2.0, ui.visuals().widgets.hovered.bg_fill);
         }
@@ -4363,6 +4387,13 @@ impl Launcher {
                     vec2(ui.available_width(), TOOLBAR_ROW_HEIGHT),
                     Layout::right_to_left(Align::Center),
                     |ui| {
+                        if self.gamescope {
+                            let close = top_button(ui, &self.artwork, "status-bad", "Close Window");
+                            close.context_menu(|ui| self.toolbar_context_menu(ui));
+                            if close.clicked() {
+                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        }
                         let account = self
                             .accounts
                             .iter()
@@ -6187,6 +6218,11 @@ impl eframe::App for Launcher {
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "linux")]
+        {
+            crate::system::display::capture_x11_window(_frame);
+            self.file_drag.update(ctx);
+        }
         #[cfg(windows)]
         self.windows_alt_menu.get_or_init(|| {
             crate::system::windows_alt_menu::AltMenuListener::install(_frame, ctx)
@@ -6252,10 +6288,19 @@ fn main_window_from_preferences(preferences: Option<Preferences>) -> egui::Viewp
 
 impl Launcher {
     pub(crate) fn queue_startup_instance_path_check(&mut self) {
-        self.startup_instance_path_warning = instance_path_warning::startup_warning(
+        if let Some(body) = instance_path_warning::noexec_warning(&self.preferences.jvm_args) {
+            self.startup_warnings.push_back(MessageBoxSpec::information(
+                "tmp-noexec-warning", "Incompatible system configuration", body,
+            ));
+        }
+        if let Some(body) = instance_path_warning::startup_warning(
             self.store.instances_dir(),
             &std::env::temp_dir(),
-        );
+        ) {
+            self.startup_warnings.push_back(MessageBoxSpec::warning(
+                "instance-path-warning", "Instance folder", body,
+            ));
+        }
     }
 
     fn capture_main_window(&mut self, ctx: &Context) {
@@ -6314,10 +6359,8 @@ impl Launcher {
             return;
         }
         if self.setup_wizard.is_none() && self.dialog.is_none()
-            && let Some(body) = self.startup_instance_path_warning.take()
+            && let Some(spec) = self.startup_warnings.pop_front()
         {
-            let spec = MessageBoxSpec::warning("instance-path-warning", "Instance folder", body)
-                .with_buttons([MessageButton::ok()]).with_default("ok");
             self.open_message_box(spec, MessageContinuation::None);
         }
         if !cfg!(test) {

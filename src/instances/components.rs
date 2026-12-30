@@ -219,7 +219,52 @@ fn read_patch_value(path: &Path) -> Option<Value> {
 }
 
 pub(crate) fn read_component_patch(patches_dir: &Path, uid: &str) -> Option<Value> {
-    read_patch_value(&component_patch_path(patches_dir, uid)?)
+    let mut patch = read_patch_value(&component_patch_path(patches_dir, uid)?)?;
+    normalize_legacy_component(&mut patch);
+    Some(patch)
+}
+
+pub(crate) fn component_uid(patch: &Value) -> Option<&str> {
+    patch.get("uid").or_else(|| patch.get("fileId"))?.as_str()
+}
+
+/// Normalize OneSix aliases for launch and dependency resolution without rewriting user patches.
+pub(crate) fn normalize_legacy_component(patch: &mut Value) {
+    if patch.get("uid").is_none() && let Some(uid) = component_uid(patch) {
+        patch["uid"] = json!(uid);
+    }
+    if let Some(version) = patch["mcVersion"].as_str().filter(|version| !version.is_empty()) {
+        // Upstream's RequireSet uses the UID as its key. An explicit requirement wins.
+        let minecraft = json!({"uid": "net.minecraft", "equals": version});
+        if let Some(requires) = patch.get_mut("requires") {
+            if let Some(entries) = requires.as_array_mut()
+                && !entries.iter().any(|entry| entry["uid"] == "net.minecraft")
+            {
+                entries.push(minecraft);
+            }
+        } else {
+            patch["requires"] = json!([minecraft]);
+        }
+    }
+}
+
+pub(crate) fn component_asset_index(patch: &Value) -> Option<Value> {
+    patch.get("assetIndex").cloned().or_else(|| {
+        let id = patch["assets"].as_str().filter(|id| !id.is_empty())?;
+        Some(json!({"id": id}))
+    })
+}
+
+pub(crate) fn component_main_jar(patch: &Value) -> Option<Value> {
+    if let Some(main) = patch.get("mainJar") {
+        return Some(main.clone());
+    }
+    let id = patch["id"].as_str().filter(|id| !id.is_empty())?;
+    let client = patch["downloads"].get("client")?;
+    Some(json!({
+        "name": format!("com.mojang:minecraft:{id}:client"),
+        "downloads": {"artifact": client}
+    }))
 }
 
 fn component_patch_path(patches_dir: &Path, uid: &str) -> Option<PathBuf> {
@@ -547,121 +592,178 @@ fn patch_problems(uid: &str, patch: &Value) -> (Vec<String>, Vec<String>) {
         && !main_jar.is_object()
     {
         errors.push(format!("Component {uid} requires an object for mainJar."));
+    } else if patch.get("mainJar").is_none() && patch["id"].as_str().is_some_and(|id| !id.is_empty())
+        && !patch["downloads"]["client"].is_object()
+    {
+        errors.push(format!("Component {uid} is missing its Minecraft client download."));
     }
     (errors, warnings)
 }
 
 /// Collects enabled component overrides from `patches/<uid>.json` in component order.
+#[cfg(test)]
 pub(crate) fn resolve_component_patch_overrides(
     instance: &Instance,
 ) -> Result<ComponentPatchOverrides> {
-    let pack = read_pack_json(&instance.path)?;
-    let Some(arr) = pack["components"].as_array() else {
-        return Ok(ComponentPatchOverrides::default());
-    };
-    let patches_dir = instance.path.join("patches");
+    resolve_local_patches(instance).map(|(overrides, _)| overrides)
+}
+
+#[cfg(test)]
+fn resolve_local_patches(instance: &Instance) -> Result<(ComponentPatchOverrides, PatchJvmArguments)> {
     let mut out = ComponentPatchOverrides::default();
-    for entry in arr {
-        if entry["disabled"].as_bool() == Some(true) {
+    let mut jvm = PatchJvmArguments::default();
+    let pack = read_pack_json(&instance.path)?;
+    for entry in pack["components"].as_array().into_iter().flatten() {
+        if entry["disabled"] == true {
             continue;
         }
-        let Some(uid) = entry["uid"].as_str() else {
-            continue;
-        };
-        let Some(patch) = read_component_patch(&patches_dir, uid) else {
-            ensure!(!super::is_local_jar_mod(uid), "Read jar mod component {uid}: the patch file is missing or invalid");
-            if let Some(path) = component_patch_path(&patches_dir, uid)
-                && path.exists()
-            {
-                anyhow::bail!("Read component patch at {}", path.display());
-            }
-            continue;
-        };
-        let (errors, warnings) = patch_problems(uid, &patch);
-        ensure!(errors.is_empty(), "{}", errors.join("\n"));
-        out.warnings.extend(warnings);
-        collect_component_jars(instance, uid, &patch, &mut out)?;
-        if uid == "net.minecraft" {
-            out.minecraft_version = patch["version"].as_str().filter(|value| !value.is_empty()).map(str::to_owned);
-            out.minecraft_type = patch["type"].as_str().filter(|value| !value.is_empty()).map(str::to_owned);
-            out.assets = patch.get("assetIndex").cloned();
-        }
-        if let Some(main_class) = patch["mainClass"].as_str().filter(|s| !s.trim().is_empty()) {
-            out.main_class = Some(main_class.trim().to_owned());
-        }
-        if let Some(applet_class) = patch["appletClass"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
+        if let Some(uid) = entry["uid"].as_str()
+            && let Some(patch) = enabled_component_patch(instance, uid)?
         {
-            out.applet_class = Some(applet_class.trim().to_owned());
+            apply_component_patch(instance, uid, &patch, &mut out, &mut jvm)?;
         }
-        if let Some(mc_args) = patch["minecraftArguments"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-        {
-            out.minecraft_arguments = Some(mc_args.trim().to_owned());
-        }
-        if let Some(tweakers) = patch.get("+tweakers").and_then(Value::as_array) {
-            for item in tweakers {
-                if let Some(t) = item.as_str().filter(|s| !s.trim().is_empty()) {
-                    let owned = t.trim().to_owned();
-                    out.tweakers.retain(|existing| existing != &owned);
-                    out.tweakers.push(owned);
-                }
-            }
-        }
-        if let Some(traits) = patch.get("+traits").and_then(Value::as_array) {
-            for item in traits {
-                if let Some(t) = item.as_str().filter(|s| !s.trim().is_empty()) {
-                    let owned = t.trim().to_owned();
-                    if !out.traits.contains(&owned) {
-                        out.traits.push(owned);
-                    }
-                }
-            }
-        }
-        if let Some(majors) = patch.get("compatibleJavaMajors").and_then(Value::as_array) {
-            for item in majors {
-                if let Some(major) = item.as_u64().and_then(|v| u32::try_from(v).ok())
-                    && major > 0
-                    && !out.compatible_java_majors.contains(&major)
-                {
-                    out.compatible_java_majors.push(major);
-                }
-            }
-        }
-        if let Some(java_name) = patch["compatibleJavaName"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-        {
-            out.compatible_java_name = Some(java_name.trim().to_owned());
-        }
-        for key in ["libraries", "+libraries"] {
-            if let Some(libs) = patch.get(key).and_then(Value::as_array) {
-                out.libraries.extend(libs.iter().cloned());
-            }
-        }
-        if let Some(files) = patch["mavenFiles"].as_array() {
-            out.maven_files.extend(files.iter().cloned());
-        }
-        for key in ["mods", "+mods"] {
-            if let Some(mods) = patch[key].as_array() {
-                out.mods.extend(mods.iter().cloned());
+    }
+    Ok((out, jvm))
+}
+
+pub(crate) fn enabled_component_patch(instance: &Instance, uid: &str) -> Result<Option<Value>> {
+    let dir = instance.path.join("patches");
+    let path = component_patch_path(&dir, uid).context("Invalid component UID in instance profile")?;
+    if let Some(patch) = read_component_patch(&dir, uid) {
+        return Ok(Some(patch));
+    }
+    ensure!(!super::is_local_jar_mod(uid), "Read jar mod component {uid}: the patch file is missing or invalid");
+    ensure!(!path.exists(), "Read component patch at {}", path.display());
+    Ok(None)
+}
+
+/// Apply a local or catalog version file in pack order. Keep JVM additions and
+/// profile overrides on the same snapshot so they cannot disagree mid-launch.
+pub(crate) fn apply_component_patch(
+    instance: &Instance,
+    uid: &str,
+    patch: &Value,
+    out: &mut ComponentPatchOverrides,
+    args: &mut PatchJvmArguments,
+) -> Result<()> {
+    let (errors, warnings) = patch_problems(uid, patch);
+    ensure!(errors.is_empty(), "{}", errors.join("\n"));
+    out.warnings.extend(warnings);
+    collect_component_jars(instance, uid, patch, out)?;
+    if uid == "net.minecraft" {
+        out.minecraft_version = patch["version"].as_str().filter(|value| !value.is_empty()).map(str::to_owned);
+        out.minecraft_type = patch["type"].as_str().filter(|value| !value.is_empty()).map(str::to_owned);
+        out.assets = component_asset_index(patch);
+    }
+    if let Some(main_class) = patch["mainClass"].as_str().filter(|s| !s.trim().is_empty()) {
+        out.main_class = Some(main_class.trim().to_owned());
+    }
+    if let Some(applet_class) = patch["appletClass"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        out.applet_class = Some(applet_class.trim().to_owned());
+    }
+    if let Some(mc_args) = patch["minecraftArguments"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        out.minecraft_arguments = Some(mc_args.trim().to_owned());
+    }
+    if let Some(tweakers) = patch.get("+tweakers").and_then(Value::as_array) {
+        for item in tweakers {
+            if let Some(t) = item.as_str().filter(|s| !s.trim().is_empty()) {
+                let owned = t.trim().to_owned();
+                out.tweakers.retain(|existing| existing != &owned);
+                out.tweakers.push(owned);
             }
         }
     }
-    Ok(out)
+    if let Some(traits) = patch.get("+traits").and_then(Value::as_array) {
+        for item in traits {
+            if let Some(t) = item.as_str().filter(|s| !s.trim().is_empty()) {
+                let owned = t.trim().to_owned();
+                if !out.traits.contains(&owned) {
+                    out.traits.push(owned);
+                }
+            }
+        }
+    }
+    if let Some(majors) = patch.get("compatibleJavaMajors").and_then(Value::as_array) {
+        for item in majors {
+            if let Some(major) = item.as_u64().and_then(|v| u32::try_from(v).ok())
+                && major > 0
+                && !out.compatible_java_majors.contains(&major)
+            {
+                out.compatible_java_majors.push(major);
+            }
+        }
+    }
+    if let Some(java_name) = patch["compatibleJavaName"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        out.compatible_java_name = Some(java_name.trim().to_owned());
+    }
+    for key in ["libraries", "+libraries"] {
+        if let Some(libs) = patch.get(key).and_then(Value::as_array) {
+            out.libraries.extend(libs.iter().cloned());
+        }
+    }
+    if let Some(files) = patch["mavenFiles"].as_array() {
+        out.maven_files.extend(files.iter().cloned());
+    }
+    for key in ["mods", "+mods"] {
+        if let Some(mods) = patch[key].as_array() {
+            out.mods.extend(mods.iter().cloned());
+        }
+    }
+    let agents_dir = instance.path.join("agents");
+    for key in ["+agents", "agents"] {
+        if let Some(agent_list) = patch.get(key).and_then(Value::as_array) {
+            for agent in agent_list {
+                let lib = agent.get("library").unwrap_or(agent);
+                let mut library = lib.clone();
+                let filename = lib["MMC-filename"]
+                    .as_str()
+                    .or_else(|| lib["filename"].as_str());
+                let in_agents_dir = is_local_agent_uid(uid)
+                    || filename.is_some_and(|name| is_instance_id(name) && is_file(&agents_dir.join(name)));
+                let local_root = if in_agents_dir {
+                    if let Some(filename) = filename {
+                        library["MMC-filename"] = filename.into();
+                        library["MMC-hint"] = "local".into();
+                    }
+                    agents_dir.clone()
+                } else {
+                    instance.path.join("libraries")
+                };
+                let argument = agent["argument"].as_str().filter(|arg| !arg.is_empty()).map(str::to_owned);
+                args.agents.push(PatchAgent { library, argument, local_root });
+            }
+        }
+    }
+    if let Some(jvm_args) = patch.get("+jvmArgs").and_then(Value::as_array) {
+        for arg in jvm_args {
+            if let Some(s) = arg.as_str()
+                && !s.is_empty()
+            {
+                args.extra.push(s.to_owned());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn collect_component_jars(
     instance: &Instance, uid: &str, patch: &Value, out: &mut ComponentPatchOverrides,
 ) -> Result<()> {
-    let main = patch.get("mainJar");
+    let main = component_main_jar(patch);
     let jars = patch.get("jarMods").and_then(Value::as_array);
     let local_mods = instance.path.join("jarmods");
     let legacy = patch["+jarMods"].as_array();
     if super::is_local_jar_mod(uid) && legacy.is_none()
-        && main.into_iter().chain(jars.into_iter().flatten()).all(|jar| jar["MMC-hint"] == "local")
+        && main.iter().chain(jars.into_iter().flatten()).all(|jar| jar["MMC-hint"] == "local")
     {
         let resolved = super::resolve_jar_mods(&instance.path, &[uid.to_owned()])?;
         if let Some(path) = resolved.main_jar {
@@ -672,7 +774,7 @@ fn collect_component_jars(
     }
     if let Some(main) = main {
         let local_root = if super::is_local_jar_mod(uid) { local_mods.clone() } else { instance.path.join("libraries") };
-        out.main_jar = Some(PatchJar::Library { definition: main.clone(), local_root });
+        out.main_jar = Some(PatchJar::Library { definition: main, local_root });
     }
     if let Some(jars) = jars {
         for jar in jars {
@@ -714,65 +816,6 @@ pub(crate) struct PatchAgent {
     pub(crate) library: Value,
     pub(crate) argument: Option<String>,
     pub(crate) local_root: PathBuf,
-}
-
-pub(crate) fn patch_jvm_arguments(instance: &Instance) -> Result<PatchJvmArguments> {
-    let pack = read_pack_json(&instance.path)?;
-    let Some(arr) = pack["components"].as_array() else {
-        return Ok(PatchJvmArguments::default());
-    };
-    let patches_dir = instance.path.join("patches");
-    let agents_dir = instance.path.join("agents");
-    let mut args = PatchJvmArguments::default();
-    for entry in arr {
-        if entry["disabled"].as_bool() == Some(true) {
-            continue;
-        }
-        let Some(uid) = entry["uid"].as_str() else {
-            continue;
-        };
-        if !is_instance_id(uid) {
-            continue;
-        }
-        let patch_path = patches_dir.join(format!("{uid}.json"));
-        let Some(patch) = read_patch_value(&patch_path) else {
-            continue;
-        };
-        for key in ["+agents", "agents"] {
-            if let Some(agent_list) = patch.get(key).and_then(Value::as_array) {
-                for agent in agent_list {
-                    let lib = agent.get("library").unwrap_or(agent);
-                    let mut library = lib.clone();
-                    let filename = lib["MMC-filename"]
-                        .as_str()
-                        .or_else(|| lib["filename"].as_str());
-                    let in_agents_dir = is_local_agent_uid(uid)
-                        || filename.is_some_and(|name| is_instance_id(name) && is_file(&agents_dir.join(name)));
-                    let local_root = if in_agents_dir {
-                        if let Some(filename) = filename {
-                            library["MMC-filename"] = filename.into();
-                            library["MMC-hint"] = "local".into();
-                        }
-                        agents_dir.clone()
-                    } else {
-                        instance.path.join("libraries")
-                    };
-                    let argument = agent["argument"].as_str().filter(|arg| !arg.is_empty()).map(str::to_owned);
-                    args.agents.push(PatchAgent { library, argument, local_root });
-                }
-            }
-        }
-        if let Some(jvm_args) = patch.get("+jvmArgs").and_then(Value::as_array) {
-            for arg in jvm_args {
-                if let Some(s) = arg.as_str()
-                    && !s.is_empty()
-                {
-                    args.extra.push(s.to_owned());
-                }
-            }
-        }
-    }
-    Ok(args)
 }
 
 impl Store {
@@ -1089,10 +1132,14 @@ impl Store {
             );
             let patch: Value = serde_json::from_slice(&raw)
                 .with_context(|| format!("Invalid JSON in {}", source.display()))?;
-            let uid = patch["uid"]
-                .as_str()
-                .context("Imported component JSON must define a string \"uid\"")?;
-            ensure!(is_instance_id(uid), "Invalid component uid \"{uid}\"");
+            let uid = component_uid(&patch)
+                .context("Imported component JSON must define a string \"uid\" or \"fileId\"")?;
+            ensure!(
+                is_instance_id(uid) && uid.split('.').all(|part| {
+                    !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                }),
+                "Invalid component uid \"{uid}\""
+            );
             ensure!(
                 existing.insert(patch_key(uid)),
                 "Component \"{uid}\" is already present in this instance"
@@ -1302,6 +1349,92 @@ mod component_tests {
     }
 
     #[test]
+    fn legacy_component_import_resolves_file_id_and_minecraft_requirement() -> Result<()> {
+        let (_root, store, instance) = test_store_with_instance()?;
+        let incoming = tempdir()?;
+        let source = incoming.path().join("old-format.json");
+        let patch = json!({
+            "fileId": "org.example.legacy",
+            "name": "Legacy",
+            "version": "1",
+            "mcVersion": "1.19.4",
+            "requires": [{"uid": "org.lwjgl3"}]
+        });
+        let bytes = serde_json::to_vec(&patch)?;
+        fs::write(&source, &bytes)?;
+        assert_eq!(store.import_component_files(&instance, std::slice::from_ref(&source))?, 1);
+        let path = instance.path.join("patches/org.example.legacy.json");
+        assert_eq!(fs::read(path)?, bytes);
+        let components = load_instance_components(&instance)?;
+        let legacy = components.iter().find(|c| c.uid == "org.example.legacy").unwrap();
+        assert_eq!(legacy.severity, ComponentSeverity::Bad);
+        assert!(legacy.problems.iter().any(|p| p.contains("1.19.4") && p.contains("1.20.1")));
+        assert!(legacy.requires.contains(&("org.lwjgl3".into(), None)));
+        assert!(legacy.requires.contains(&("net.minecraft".into(), Some("1.19.4".into()))));
+        assert!(crate::minecraft::validate_launch_profile(&instance).is_err());
+        assert!(store.import_component_files(&instance, std::slice::from_ref(&source)).is_err());
+
+        for invalid in [
+            json!({"fileId": "../invalid"}),
+            json!({"fileId": "invalid:stream"}),
+            json!({"uid": null, "fileId": "valid"}),
+        ] {
+            fs::write(&source, serde_json::to_vec(&invalid)?)?;
+            assert!(store.import_component_files(&instance, std::slice::from_ref(&source)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_minecraft_requirement_preserves_explicit_selection() {
+        let mut patch = json!({
+            "uid": "modern", "fileId": "old", "mcVersion": "1.7.10",
+            "requires": [{"uid": "net.minecraft", "equals": "1.8.9"}]
+        });
+        let original = patch.clone();
+        normalize_legacy_component(&mut patch);
+        assert_eq!(patch, original);
+    }
+
+    #[test]
+    fn legacy_mojang_component_derives_client_and_assets_until_explicitly_overridden() -> Result<()> {
+        let (_root, _store, instance) = test_store_with_instance()?;
+        let folder = instance.path.join("patches");
+        fs::create_dir_all(&folder)?;
+        let path = folder.join("net.minecraft.json");
+        let client = json!({
+            "url": "https://example.invalid/client.jar",
+            "sha1": "a".repeat(40),
+            "size": 100
+        });
+        let mut patch = json!({
+            "fileId": "net.minecraft", "id": "1.20.1", "assets": "legacy",
+            "downloads": {"client": client}
+        });
+        fs::write(&path, serde_json::to_vec(&patch)?)?;
+        let profile = resolve_component_patch_overrides(&instance)?;
+        assert_eq!(profile.assets, Some(json!({"id": "legacy"})));
+        let Some(PatchJar::Library { definition, .. }) = profile.main_jar else {
+            anyhow::bail!("Missing reconstructed main JAR");
+        };
+        assert_eq!(definition["name"], "com.mojang:minecraft:1.20.1:client");
+        assert_eq!(definition["downloads"]["artifact"], client);
+
+        patch["mainJar"] = json!({"name": "org.example:replacement:1"});
+        patch["assetIndex"] = json!({"id": "modern", "url": "https://example.invalid/index.json"});
+        fs::write(&path, serde_json::to_vec(&patch)?)?;
+        let profile = resolve_component_patch_overrides(&instance)?;
+        assert_eq!(profile.assets.as_ref(), Some(&patch["assetIndex"]));
+        assert!(matches!(profile.main_jar, Some(PatchJar::Library { definition, .. }) if definition == patch["mainJar"]));
+
+        patch.as_object_mut().unwrap().remove("mainJar");
+        patch.as_object_mut().unwrap().remove("downloads");
+        fs::write(&path, serde_json::to_vec(&patch)?)?;
+        assert!(resolve_component_patch_overrides(&instance).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn component_import_restores_patches_when_a_later_input_fails() -> Result<()> {
         let (_root, store, instance) = test_store_with_instance()?;
         let incoming = tempdir()?;
@@ -1371,7 +1504,7 @@ mod component_tests {
         f.write_all(b"PK\x03\x04agent")?;
 
         assert_eq!(store.add_java_agents(&instance, &[agent_jar])?, 1);
-        let args = patch_jvm_arguments(&instance)?.agents;
+        let args = resolve_local_patches(&instance)?.1.agents;
         assert_eq!(args.len(), 1);
         assert_eq!(args[0].local_root, instance.path.join("agents"));
         assert!(args[0].local_root.join(args[0].library["MMC-filename"].as_str().unwrap()).is_file());

@@ -2504,7 +2504,7 @@ impl ResourceBrowserModal {
                 }
             }
             ui.separator();
-            super::rich_text::render(ui, &details.body);
+            super::rich_text::render_project_description(ui, &details.body);
         } else {
             if let Some(url) = super::browser_ui::safe_http_url(sel.project.website_url.as_deref()) {
                 ui.hyperlink_to(&sel.project.title, url);

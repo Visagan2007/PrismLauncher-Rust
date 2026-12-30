@@ -166,6 +166,8 @@ pub(super) struct VersionDetails {
 
 #[derive(Default)]
 pub(super) struct PrismLaunchMetadata {
+    pub(super) extras: serde_json::Map<String, serde_json::Value>,
+    pub(super) loader: Option<LoaderProfile>,
     pub(super) resolved: bool,
     pub(super) lwjgl: Option<(super::runtime_libraries::RuntimeKind, String)>,
     pub(super) applet_class: Option<String>,
@@ -442,6 +444,8 @@ pub(super) struct LoaderVersion {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct LoaderProfile {
+    #[serde(skip)]
+    pub(super) extras: serde_json::Map<String, serde_json::Value>,
     pub(super) inherits_from: String,
     pub(super) main_class: String,
     pub(super) libraries: Vec<MavenLibrary>,

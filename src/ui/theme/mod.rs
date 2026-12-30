@@ -7,12 +7,44 @@ pub(in crate::ui) use native::sync_titlebars;
 
 use std::path::Path;
 
-use eframe::egui::{self, Color32, CornerRadius, Stroke};
+use eframe::egui::{self, Color32, Stroke};
 
 use crate::minecraft::LogLevel;
 
 use self::custom::CustomThemeEntry;
 use self::stylesheet::{StyleSheet, WidgetAncestor, WidgetState, WidgetStyle};
+
+pub(in crate::ui) fn font_size(value: &str) -> Option<f32> {
+    let (number, scale) = if let Some(value) = value.strip_suffix("pt") {
+        (value, 96.0 / 72.0)
+    } else if let Some(value) = value.strip_suffix("px") {
+        (value, 1.0)
+    } else {
+        return None;
+    };
+    let pixels = number.trim().parse::<f32>().ok()? * scale;
+    (pixels.is_finite() && pixels > 0.0).then(|| pixels.clamp(5.0, 96.0))
+}
+
+pub(in crate::ui) fn font_family(ui: &egui::Ui, families: &str) -> Option<egui::FontFamily> {
+    use egui::FontFamily;
+    for name in families
+        .split(',')
+        .map(|s| s.trim().trim_matches(['\'', '"']))
+    {
+        let family = match name.to_ascii_lowercase().as_str() {
+            "monospace" | "courier" | "courier new" | "consolas" => Some(FontFamily::Monospace),
+            "sans-serif" | "serif" | "arial" => Some(FontFamily::Proportional),
+            _ => ui.fonts(|fonts| fonts.families().into_iter().find(|family| {
+                matches!(family, FontFamily::Name(registered) if registered.eq_ignore_ascii_case(name))
+            })),
+        };
+        if let Some(family) = family {
+            return Some(family);
+        }
+    }
+    None
+}
 
 pub(in crate::ui) const LOG_LEVEL_COUNT: usize = 9;
 
@@ -721,7 +753,7 @@ impl ResolvedTheme {
             }
             visuals.window_stroke = window.stroke(visuals.window_stroke);
             if let Some(radius) = window.radius {
-                visuals.window_corner_radius = CornerRadius::same(radius);
+                visuals.window_corner_radius = radius;
             }
             if let Some(text) = window.foreground {
                 visuals.widgets.noninteractive.fg_stroke.color = text;
@@ -731,7 +763,7 @@ impl ResolvedTheme {
             self.button_style(WidgetState::HOVER.with(WidgetState::PRESSED, true)).apply(&mut visuals.widgets.active);
             self.button_style(WidgetState::OPEN).apply(&mut visuals.widgets.open);
             let menu = self.widget(&["QWidget", "QMenu"], None, WidgetState::default());
-            if let Some(radius) = menu.radius { visuals.menu_corner_radius = CornerRadius::same(radius); }
+            if let Some(radius) = menu.radius { visuals.menu_corner_radius = radius; }
             let input = self.widget(&["QWidget", "QLineEdit", "QTextEdit"], None, WidgetState::default());
             if let Some(fill) = input.background { visuals.extreme_bg_color = fill; }
             let selected = self.widget(&["QAbstractItemView", "QTreeView", "QListView", "QTableView"], Some("item"), WidgetState::SELECTED);
@@ -907,6 +939,36 @@ impl ThemeRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_description_renders_qss_defaults_and_inline_overrides_in_one_paragraph() {
+        let ctx = egui::Context::default();
+        let mut theme = ResolvedTheme::dark();
+        theme.sheet = Some(std::sync::Arc::new(StyleSheet::parse(
+            "QTextBrowser#packDescription { font: 12pt monospace; color: #123456; padding: 3px; }",
+            Path::new("."),
+        )));
+        theme.store_in_ctx(&ctx);
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let original = ui.visuals().override_text_color;
+                super::super::rich_text::render_project_description(ui,
+                    r#"<p align="right">Start<span style="color:red; font-size:20px">End</span></p>"#);
+                assert_eq!(ui.visuals().override_text_color, original);
+            });
+        });
+        let text = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == "StartEnd" => Some(text),
+            _ => None,
+        }).expect("Expected one styled paragraph");
+        let job = &text.galley.job;
+        assert_eq!(job.halign, egui::Align::RIGHT);
+        assert_eq!(job.sections.len(), 2);
+        assert_eq!(job.sections[0].format.font_id, egui::FontId::monospace(16.0));
+        assert_eq!(job.sections[0].format.color, Color32::from_rgb(18, 52, 86));
+        assert_eq!(job.sections[1].format.font_id, egui::FontId::monospace(20.0));
+        assert_eq!(job.sections[1].format.color, Color32::RED);
+    }
 
     #[test]
     fn dark_and_bright_themes_match_prism_launcher_qpalette() {

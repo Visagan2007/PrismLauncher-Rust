@@ -256,7 +256,8 @@ impl MetaClient {
     /// Fetches raw component specification JSON preserving all patch fields.
     pub fn fetch_component_raw(&self, uid: &str, version: &str) -> Result<serde_json::Value> {
         let decode = |body: &[u8]| -> Result<serde_json::Value> {
-            let value: serde_json::Value = serde_json::from_slice(body)?;
+            let mut value: serde_json::Value = serde_json::from_slice(body)?;
+            crate::instances::components::normalize_legacy_component(&mut value);
             ensure!(
                 value["formatVersion"].as_u64() == Some(1)
                     && value["uid"].as_str() == Some(uid)

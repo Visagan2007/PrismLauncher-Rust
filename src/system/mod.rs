@@ -12,11 +12,15 @@ pub(crate) mod filesystem;
 pub mod http;
 pub(crate) mod http_cache;
 pub(crate) mod launcher_log;
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_file_drag;
 pub mod local_peer;
 #[cfg(target_os = "macos")]
 pub mod macos_menu;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_open;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_file_drag;
 #[cfg(windows)]
 pub(crate) mod windows_alt_menu;
 #[cfg(all(windows, not(debug_assertions)))]

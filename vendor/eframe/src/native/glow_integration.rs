@@ -566,12 +566,16 @@ impl GlowWinitRunning<'_> {
             let Some(window) = viewport.window.as_ref() else {
                 return Ok(EventResult::Wait);
             };
+            #[cfg(target_os = "linux")]
+            crate::native_window::register(&egui_ctx, viewport_id, window);
             egui_winit::update_viewport_info(&mut viewport.info, &egui_ctx, window, false);
 
             let Some(egui_winit) = viewport.egui_winit.as_mut() else {
                 return Ok(EventResult::Wait);
             };
             let mut raw_input = egui_winit.take_egui_input(window);
+            #[cfg(target_os = "linux")]
+            crate::native_window::update_input(&egui_ctx, &mut raw_input);
             let viewport_ui_cb = viewport.viewport_ui_cb.clone();
 
             self.integration.pre_update();
@@ -1501,9 +1505,13 @@ fn render_immediate_viewport(
         let (Some(egui_winit), Some(window)) = (&mut viewport.egui_winit, &viewport.window) else {
             return;
         };
+        #[cfg(target_os = "linux")]
+        crate::native_window::register(egui_ctx, viewport_id, window);
         egui_winit::update_viewport_info(&mut viewport.info, egui_ctx, window, false);
 
         let mut raw_input = egui_winit.take_egui_input(window);
+        #[cfg(target_os = "linux")]
+        crate::native_window::update_input(egui_ctx, &mut raw_input);
         raw_input.viewports = glutin
             .viewports
             .iter()

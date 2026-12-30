@@ -1,19 +1,33 @@
-use crate::ui::localization::tr;
-use super::{Launcher, Preferences};
+use super::{
+    Launcher, Preferences, ProgressDialogUiState,
+    artwork::{Artwork, SvgTone},
+    localization::{tr, tr_args},
+    message_box::{MessageBoxIcon, MessageBoxState, message_viewport_title, paint_status_icon},
+    progress_dialog::{PROGRESS_WIDTH, show_startup_progress},
+    widgets::{DialogButtonGroup, paint_vector_chevron, platform_button_order, ui_bold_font},
+};
 use crate::{
-    instances::ini,
-    system::progress::{BatchProgressThrottle, TaskProgress},
+    instances::{components::strip_windows_verbatim, ini, plain_copy_entry},
+    system::progress::{BatchProgressThrottle, TaskProgress, format_transfer_details},
 };
 use anyhow::{Context as _, Result, ensure};
-use eframe::{App, egui};
+use eframe::{
+    App,
+    egui::{self, ViewportCommand},
+};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     env, fs,
     io::{Read, Write},
     path::{Component, Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
+    time::Instant,
 };
 
 const STAGE_PREFIX: &str = ".prism-rust-migration-";
@@ -55,6 +69,12 @@ impl Candidate {
     fn marker(&self, destination: &Path) -> PathBuf {
         destination.join(format!("{}_nomigrate.txt", self.name))
     }
+
+    fn has_config(&self) -> bool {
+        CONFIG_FILES[..3]
+            .iter()
+            .any(|file| self.root.join(file).is_file())
+    }
 }
 
 fn discover(destination: &Path, search_roots: &[PathBuf]) -> Vec<Candidate> {
@@ -85,10 +105,7 @@ fn discover(destination: &Path, search_roots: &[PathBuf]) -> Vec<Candidate> {
                 if candidate.marker(&destination).exists() {
                     continue;
                 }
-                if CONFIG_FILES[..3]
-                    .iter()
-                    .any(|file| candidate.root.join(file).is_file())
-                {
+                if candidate.has_config() {
                     candidates.push(candidate);
                 }
             }
@@ -111,13 +128,13 @@ fn populated(destination: &Path) -> bool {
         )
 }
 
-pub(crate) fn offer(destination: &Path) -> Result<Option<Candidate>> {
+pub(crate) fn offer(destination: &Path) -> Result<VecDeque<Candidate>> {
     recover_publications(destination)?;
     let mut search = Vec::new();
     if let Some(parent) = destination.parent() {
         search.push(parent.to_owned());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
     if let Some(home) = env::var_os("HOME") {
         search.push(PathBuf::from(&home).join(".local/share"));
         search.push(PathBuf::from(&home).join(".local/share/PrismLauncher"));
@@ -131,26 +148,7 @@ pub(crate) fn offer(destination: &Path) -> Result<Option<Candidate>> {
     if let Some(home) = env::var_os("HOME") {
         search.push(PathBuf::from(home).join("Library/Application Support"));
     }
-    for candidate in discover(destination, &search) {
-        let description = format!(
-            "Existing {} data was found at {}. Copy the launcher profile, instances, compatible accounts, settings and downloaded game files into {}?",
-            candidate.name,
-            candidate.root.display(),
-            destination.display()
-        );
-        let yes = rfd::MessageDialog::new()
-            .set_title("Migrate launcher data")
-            .set_level(rfd::MessageLevel::Info)
-            .set_description(&description)
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .show()
-            == rfd::MessageDialogResult::Yes;
-        if yes {
-            return Ok(Some(candidate));
-        }
-        ini::write_atomic(&candidate.marker(destination), b"Migration declined\n")?;
-    }
-    Ok(None)
+    Ok(discover(destination, &search).into())
 }
 
 #[derive(Clone)]
@@ -293,23 +291,38 @@ fn safe_relative(path: &Path) -> bool {
     })
 }
 
-#[derive(Clone)]
-enum CopyItem {
-    Directory(PathBuf),
-    File {
-        source: PathBuf,
-        relative: PathBuf,
-        length: u64,
-        modified: Option<std::time::SystemTime>,
-    },
+struct CopyItem {
+    source: PathBuf,
+    relative: PathBuf,
+    length: u64,
+    modified: Option<std::time::SystemTime>,
+    runtime_log: bool,
+}
+
+// Keep the exception local to the launcher's own logs and each instance's
+// game log directory. Worlds and mods can contain unrelated files named *.log.
+fn runtime_log_directory(relative: &Path, instance_roots: &HashSet<PathBuf>) -> bool {
+    relative == Path::new("imported-logs")
+        || (relative.ends_with("minecraft/logs") || relative.ends_with(".minecraft/logs"))
+            && relative
+                .ancestors()
+                .nth(3)
+                .is_some_and(|root| root == Path::new("instances") || instance_roots.contains(root))
+}
+
+fn log_unavailable(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+        // Windows sharing and lock violations while the game is writing.
+        || (cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)))
 }
 
 fn collect_directory(
     directory: &Path,
     relative: &Path,
-    external_instances: bool,
+    instance_roots: &HashSet<PathBuf>,
     allowed: &[PathBuf],
     destination: &Path,
+    payload: &Path,
     ancestors: &mut Vec<PathBuf>,
     items: &mut Vec<CopyItem>,
     progress: &TaskProgress,
@@ -327,11 +340,14 @@ fn collect_directory(
         directory.display()
     );
     ancestors.push(directory.clone());
-    items.push(CopyItem::Directory(relative.to_owned()));
-    let mut entries = fs::read_dir(&directory)?.collect::<std::io::Result<Vec<_>>>()?;
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
+    // Create each staged directory once, including empty directories. File
+    // workers never have to probe or race to create their parent directories.
+    fs::create_dir_all(payload.join(relative))?;
+    let external_instances = ancestors.len() == 1 && instance_roots.contains(relative);
+    let log_directory = runtime_log_directory(relative, instance_roots);
+    for entry in fs::read_dir(&directory)? {
         ensure!(!progress.is_cancelled(), "Migration cancelled");
+        let entry = entry?;
         let name = entry.file_name();
         if external_instances
             && (name.to_string_lossy().starts_with(".prism-rust-") || name == ".tmp")
@@ -339,29 +355,47 @@ fn collect_directory(
             continue;
         }
         let source = entry.path();
-        let target = source
-            .canonicalize()
-            .with_context(|| format!("Resolve {}", source.display()))?;
-        ensure!(
-            !target.starts_with(destination),
-            "A migration link points into the destination"
-        );
-        let metadata = target.metadata()?;
+        let runtime_log = log_directory
+            && source
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("log"));
+        // The parent is canonical. Windows already returns file metadata with
+        // directory enumeration. Only links and reparse points need resolving.
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if runtime_log && log_unavailable(&error) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let plain = plain_copy_entry(&metadata);
+        let (target, metadata) = if plain {
+            (source, metadata)
+        } else {
+            let target = source
+                .canonicalize()
+                .with_context(|| format!("Resolve {}", source.display()))?;
+            ensure!(
+                !target.starts_with(destination),
+                "A migration link points into the destination"
+            );
+            let metadata = target.metadata()?;
+            let within = allowed.iter().any(|root| target.starts_with(root))
+                || external_instances && metadata.is_dir() && target.join("instance.cfg").is_file();
+            ensure!(
+                within || ancestors.iter().any(|root| target.starts_with(root)),
+                "Linked file is outside the selected launcher data: {}",
+                source.display()
+            );
+            (target, metadata)
+        };
         let relative = relative.join(name);
-        let within = allowed.iter().any(|root| target.starts_with(root))
-            || external_instances && metadata.is_dir() && target.join("instance.cfg").is_file();
-        ensure!(
-            within || ancestors.iter().any(|root| target.starts_with(root)),
-            "Linked file is outside the selected launcher data: {}",
-            source.display()
-        );
         if metadata.is_dir() {
             collect_directory(
                 &target,
                 &relative,
-                false,
+                instance_roots,
                 allowed,
                 destination,
+                payload,
                 ancestors,
                 items,
                 progress,
@@ -370,13 +404,14 @@ fn collect_directory(
             ensure!(
                 metadata.is_file(),
                 "Cannot migrate special file {}",
-                source.display()
+                target.display()
             );
-            items.push(CopyItem::File {
+            items.push(CopyItem {
                 source: target,
                 relative,
                 length: metadata.len(),
                 modified: metadata.modified().ok(),
+                runtime_log: runtime_log && plain,
             });
         }
     }
@@ -384,75 +419,153 @@ fn collect_directory(
     Ok(())
 }
 
+fn copy_status(relative: &Path) -> String {
+    let path = relative.to_string_lossy();
+    let len = path.chars().count();
+    if len > 50 {
+        let first = path.chars().take(20).collect::<String>();
+        let last = path.chars().skip(len - 29).collect::<String>();
+        format!("Copying {first}…{last}…")
+    } else {
+        format!("Copying {path}…")
+    }
+}
+
+fn copy_file(
+    item: &CopyItem,
+    payload: &Path,
+    buffer: &mut [u8],
+    mut report: impl FnMut(u64, u64) -> Result<()>,
+) -> Result<()> {
+    let mut input = match fs::File::open(&item.source) {
+        Ok(input) => input,
+        Err(error) if item.runtime_log && log_unavailable(&error) => {
+            log::warn!(
+                "Skipping unavailable log {}: {error}",
+                item.relative.display()
+            );
+            return report(0, item.length);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut output = fs::File::create_new(payload.join(&item.relative))?;
+    // Never chase a running game's writes. Copy at most the bytes seen at
+    // scan time, and allow an earlier EOF if the log was truncated.
+    let mut remaining = item.length;
+    while remaining > 0 {
+        let chunk = remaining.min(buffer.len() as u64) as usize;
+        let count = match input.read(&mut buffer[..chunk]) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if item.runtime_log && log_unavailable(&error) => {
+                log::warn!(
+                    "Log became unavailable {}: {error}",
+                    item.relative.display()
+                );
+                break;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        output.write_all(&buffer[..count])?;
+        remaining -= count as u64;
+        report(count as u64, 0)?;
+    }
+    let metadata = input.metadata()?;
+    if item.runtime_log {
+        if remaining > 0 {
+            report(0, remaining)?;
+        }
+    } else {
+        ensure!(
+            remaining == 0
+                && metadata.len() == item.length
+                && metadata.modified().ok() == item.modified,
+            "File changed during migration. Close the game and the original launcher, then try again."
+        );
+    }
+    #[cfg(unix)]
+    output.set_permissions(metadata.permissions())?;
+    Ok(())
+}
+
 fn copy_items(items: &[CopyItem], payload: &Path, progress: &TaskProgress) -> Result<()> {
     let total = items
         .iter()
-        .map(|entry| match entry {
-            CopyItem::File { length, .. } => *length,
-            _ => 0,
-        })
-        .try_fold(0_u64, |sum, size| sum.checked_add(size))
+        .try_fold(0_u64, |sum, item| sum.checked_add(item.length))
         .context("Migration data size is too large")?;
-    progress.set_status("Copying existing launcher data…");
+    let Some(first) = items.first() else {
+        return Ok(());
+    };
+    progress.set_status(copy_status(&first.relative));
     progress.set_progress(0, Some(total));
-    let mut throttle = BatchProgressThrottle::new(total, 0);
-    let mut copied = 0;
-    let mut buffer = vec![0_u8; 256 * 1024];
-    for item in items {
-        ensure!(!progress.is_cancelled(), "Migration cancelled");
-        match item {
-            CopyItem::Directory(relative) => fs::create_dir_all(payload.join(relative))?,
-            CopyItem::File {
-                source,
-                relative,
-                length,
-                modified,
-            } => {
-                let destination = payload.join(relative);
-                fs::create_dir_all(
-                    destination
-                        .parent()
-                        .context("Missing migration file parent")?,
-                )?;
+    let started = Instant::now();
+    // Serialize only accounting so concurrent updates cannot move the bar backwards.
+    let meter = Mutex::new((0_u64, total, BatchProgressThrottle::new(total, 0)));
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let worker = || -> Result<()> {
+        let mut buffer = vec![0_u8; 256 * 1024];
+        while !failed.load(Ordering::Relaxed) {
+            ensure!(!progress.is_cancelled(), "Migration cancelled");
+            let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                break;
+            };
+            let result = copy_file(item, payload, &mut buffer, |count, skipped| {
+                ensure!(!progress.is_cancelled(), "Migration cancelled");
                 ensure!(
-                    source.metadata()?.len() == *length,
-                    "File changed during migration: {}",
-                    source.display()
+                    !failed.load(Ordering::Relaxed),
+                    "Another copy worker failed"
                 );
-                let mut input = fs::File::open(source)?;
-                let mut output = fs::File::options()
-                    .create_new(true)
-                    .write(true)
-                    .open(&destination)?;
-                let mut remaining = *length;
-                while remaining > 0 {
-                    ensure!(!progress.is_cancelled(), "Migration cancelled");
-                    let chunk = remaining.min(buffer.len() as u64) as usize;
-                    let count = input.read(&mut buffer[..chunk])?;
-                    ensure!(
-                        count > 0,
-                        "File changed during migration: {}",
-                        source.display()
-                    );
-                    output.write_all(&buffer[..count])?;
-                    remaining -= count as u64;
-                    copied += count as u64;
-                    if throttle.should_emit_done(copied, total, false) {
-                        progress.set_progress(copied, Some(total));
-                    }
+                let mut meter = meter.lock().unwrap();
+                let (copied, total, throttle) = &mut *meter;
+                *copied += count;
+                *total -= skipped;
+                if throttle.should_emit_done(*copied, *total, false) {
+                    let elapsed = started.elapsed();
+                    progress.set_progress(*copied, Some(*total));
+                    progress.set_status(copy_status(&item.relative));
+                    progress.set_details(format_transfer_details(
+                        *copied,
+                        Some(*total),
+                        elapsed,
+                        *copied as f64 / elapsed.as_secs_f64(),
+                    ));
                 }
-                let metadata = input.metadata()?;
-                ensure!(
-                    metadata.len() == *length && metadata.modified().ok() == *modified,
-                    "File changed during migration: {}",
-                    source.display()
-                );
-                #[cfg(unix)]
-                fs::set_permissions(&destination, metadata.permissions())?;
+                Ok(())
+            });
+            // Stop other workers at the next chunk, but keep the first error.
+            if let Err(error) = result
+                && !failed.swap(true, Ordering::Relaxed)
+            {
+                return Err(error.context(format!("Could not copy {}", item.relative.display())));
             }
         }
-    }
-    Ok(())
+        Ok(())
+    };
+    // Bound disk contention and reuse the migration thread as one worker.
+    let workers = thread::available_parallelism()
+        .map_or(2, usize::from)
+        .min(4)
+        .min(items.len());
+    thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 1..workers {
+            if let Ok(handle) = thread::Builder::new()
+                .name("migration-copy".into())
+                .spawn_scoped(scope, &worker)
+            {
+                handles.push(handle);
+            }
+        }
+        worker()?;
+        for handle in handles {
+            handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("Migration copy worker stopped"))??;
+        }
+        Ok(())
+    })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -552,7 +665,7 @@ fn publish(root: &Path, stage: &Path, progress: &TaskProgress) -> Result<()> {
     names.sort();
     let publication = Publication { names };
     ensure!(!progress.is_cancelled(), "Migration cancelled");
-    progress.set_abortable(false, false);
+    progress.set_abortable(true, false);
     progress.set_status("Finishing migration…");
     ini::write_atomic(&stage.join(JOURNAL), &serde_json::to_vec(&publication)?)?;
     let result = (|| -> Result<()> {
@@ -638,6 +751,7 @@ fn migrate(
         String::new()
     };
     preferences.macos_folder_bookmarks.clear();
+    progress.set_status("Scanning files...");
     let mut items = Vec::new();
     let allowed: Vec<_> = plan
         .mappings
@@ -652,9 +766,10 @@ fn migrate(
         collect_directory(
             &entry.source,
             &entry.relative,
-            instance_roots.contains(&entry.relative),
+            &instance_roots,
             &allowed,
             &plan.destination,
+            &payload,
             &mut Vec::new(),
             &mut items,
             progress,
@@ -664,30 +779,37 @@ fn migrate(
         let source = plan.source.join(file);
         if let Ok(metadata) = source.symlink_metadata() {
             ensure!(
-                metadata.is_file() && !metadata.is_symlink(),
+                metadata.is_file() && plain_copy_entry(&metadata),
                 "Invalid launcher file {}",
                 source.display()
             );
             let relative = if CONFIG_FILES.contains(file) {
+                fs::create_dir_all(payload.join("imported-configuration"))?;
                 PathBuf::from("imported-configuration").join(file)
             } else {
                 PathBuf::from(file)
             };
-            items.push(CopyItem::File {
+            items.push(CopyItem {
                 source,
                 relative,
                 length: metadata.len(),
                 modified: metadata.modified().ok(),
+                runtime_log: false,
             });
         }
     }
     copy_items(&items, &payload, progress)?;
+    drop(items);
+    ensure!(!progress.is_cancelled(), "Migration cancelled");
+    progress.set_status("Updating launcher settings…");
+    progress.set_details("");
     for root in instance_roots {
         let directory = payload.join(root);
         let Ok(entries) = fs::read_dir(directory) else {
             continue;
         };
         for entry in entries {
+            ensure!(!progress.is_cancelled(), "Migration cancelled");
             let config = entry?.path().join("instance.cfg");
             let Some(data) = ini::read_optional(&config)? else {
                 continue;
@@ -766,9 +888,240 @@ fn migrate(
     Ok(MigrationOutcome { old_accounts })
 }
 
+const PROMPT_TITLE: &str = "Migrate launcher data";
+const PROGRESS_TITLE: &str = "Migrating launcher data";
+
+pub(crate) fn initial_window() -> egui::ViewportBuilder {
+    egui::ViewportBuilder::default()
+        .with_title(message_viewport_title(PROMPT_TITLE))
+        .with_inner_size([PROGRESS_WIDTH, 144.0])
+        .with_resizable(false)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum MigrationChoice {
+    Copy,
+    Skip,
+}
+
+fn details_toggle(ui: &mut egui::Ui, expanded: &mut bool, failed: bool, color: egui::Color32) {
+    let label = tr(match (failed, *expanded) {
+        (false, false) => "Show folders",
+        (false, true) => "Hide folders",
+        (true, false) => "Show details",
+        (true, true) => "Hide details",
+    });
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let text = ui.painter().layout_no_wrap(label.to_string(), font, color);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(text.size().x + 22.0, 28.0), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label.as_ref())
+    });
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.clicked() {
+        *expanded = !*expanded;
+    }
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(
+            rect.expand2(egui::vec2(5.0, 0.0)),
+            4.0,
+            ui.visuals().widgets.hovered.weak_bg_fill,
+        );
+    }
+    ui.painter().galley(
+        rect.left_center() - egui::vec2(0.0, text.size().y / 2.0),
+        text,
+        color,
+    );
+    paint_vector_chevron(
+        ui.painter(),
+        rect.right_center() - egui::vec2(9.0, 0.0),
+        4.0,
+        2.0,
+        color,
+        !*expanded,
+    );
+}
+
+fn migration_error_summary(error: &anyhow::Error) -> String {
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        if cfg!(windows) && matches!(io.raw_os_error(), Some(32 | 33)) {
+            return tr("A file is in use. Close Minecraft and the original launcher, then retry.")
+                .into_owned();
+        }
+        match io.kind() {
+            std::io::ErrorKind::StorageFull => return tr("There isn’t enough space in the destination folder. Free up some space, then retry.").into_owned(),
+            std::io::ErrorKind::PermissionDenied => return tr("Access was denied. Check the permissions for both folders, then retry.").into_owned(),
+            _ => {}
+        }
+    }
+    let reason = error.root_cause().to_string();
+    if reason.chars().count() > 160 || reason.lines().count() > 3 || reason.contains(r"\\?\") {
+        return tr("Check the error details below, then retry or continue with Quick Setup.")
+            .into_owned();
+    }
+    reason
+}
+
+fn migration_prompt(
+    ui: &mut egui::Ui,
+    candidate: &Candidate,
+    destination: &Path,
+    logo: Option<&egui::TextureHandle>,
+    state: &mut MessageBoxState,
+    failure: Option<&anyhow::Error>,
+) -> Option<MigrationChoice> {
+    use egui::{Align, Button, Frame, Layout, Margin, RichText, Vec2, vec2};
+
+    let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
+    let name = match candidate.name {
+        "PrismLauncher" => "Prism Launcher",
+        name => name,
+    };
+    let failed = failure.is_some();
+    let heading = if failed {
+        tr_args("Couldn’t copy data from %1", &[name])
+    } else {
+        tr_args("Copy data from %1?", &[name])
+    };
+    ui.spacing_mut().item_spacing.y = 0.0;
+    Frame::new().inner_margin(Margin::symmetric(18, 16)).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 14.0;
+        ui.horizontal_top(|ui| {
+            if failed {
+                paint_status_icon(ui, MessageBoxIcon::Critical, 40.0);
+            } else if let Some(logo) = logo {
+                ui.image((logo.id(), Vec2::splat(40.0)));
+            }
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(heading)
+                    .font(ui_bold_font(ui, 17.0)).color(theme.active.window_text));
+                ui.add_space(5.0);
+                let color = super::theme::rainbow::mix(theme.active.window_text, theme.active.window, 0.16);
+                if let Some(error) = failure {
+                    let reason = migration_error_summary(error);
+                    ui.add(egui::Label::new(RichText::new(reason).color(color)).wrap().selectable(true));
+                } else {
+                    ui.label(RichText::new(tr("Your instances, settings, compatible accounts and game files will be copied. Your original files will stay in place.")).color(color));
+                }
+            });
+        });
+    });
+
+    ui.add(egui::Separator::default().spacing(1.0));
+    let mut choice = None;
+    Frame::new()
+        .fill(theme.active.alternate_base)
+        .inner_margin(Margin::symmetric(16, 11))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 28.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    details_toggle(ui, &mut state.details_expanded, failed, theme.active.link);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let actions = [MigrationChoice::Copy, MigrationChoice::Skip];
+                        for &action in platform_button_order(&actions, |action| match action {
+                            MigrationChoice::Copy => DialogButtonGroup::Accept,
+                            MigrationChoice::Skip => DialogButtonGroup::Reject,
+                        }) {
+                            let button = match action {
+                                MigrationChoice::Copy => Button::new(
+                                    RichText::new(tr(if failed { "Retry" } else { "Copy data" }))
+                                        .color(theme.active.highlighted_text),
+                                )
+                                .fill(theme.active.highlight),
+                                MigrationChoice::Skip => {
+                                    Button::new(tr(if failed { "Quick Setup" } else { "Skip" }))
+                                }
+                            };
+                            let response = ui.add(
+                                button.min_size(vec2(if failed { 104.0 } else { 90.0 }, 28.0)),
+                            );
+                            if action == MigrationChoice::Copy
+                                && !state.focus_applied
+                                && !ui.is_sizing_pass()
+                            {
+                                response.request_focus();
+                                state.focus_applied = true;
+                            }
+                            if response.clicked() {
+                                choice = Some(action);
+                            }
+                        }
+                    });
+                },
+            );
+        });
+    if state.details_expanded {
+        ui.add(egui::Separator::default().spacing(1.0));
+        Frame::new()
+            .inner_margin(Margin::symmetric(18, 12))
+            .show(ui, |ui| {
+                // Measure both paths even while the viewport still has its collapsed height.
+                egui::ScrollArea::vertical()
+                    .min_scrolled_height(170.0)
+                    .max_height(170.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if let Some(error) = failure {
+                            ui.label(
+                                RichText::new(tr("Migration error")).font(ui_bold_font(ui, 12.5)),
+                            );
+                            ui.add_space(2.0);
+                            let details = format!("{error:#}");
+                            #[cfg(windows)]
+                            let details = details.replace(r"\\?\UNC\", r"\\").replace(r"\\?\", "");
+                            ui.add(egui::Label::new(details).selectable(true).wrap());
+                            ui.add_space(10.0);
+                        }
+                        for (index, (label, path)) in [
+                            ("Source folder", candidate.root.as_path()),
+                            ("Destination folder", destination),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            if index > 0 {
+                                ui.add_space(10.0);
+                            }
+                            ui.label(RichText::new(tr(label)).font(ui_bold_font(ui, 12.5)));
+                            ui.add_space(2.0);
+                            let path = strip_windows_verbatim(path.to_owned());
+                            ui.add(
+                                egui::Label::new(path.to_string_lossy())
+                                    .selectable(true)
+                                    .wrap(),
+                            );
+                        }
+                    });
+            });
+    }
+    if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        return Some(MigrationChoice::Skip);
+    }
+    choice
+}
+
+enum MigrationStep {
+    Offer,
+    Copying {
+        dialog: Box<ProgressDialogUiState>,
+        result: mpsc::Receiver<Result<MigrationOutcome>>,
+    },
+    Failed(anyhow::Error),
+}
+
 pub(crate) struct MigrationApp {
-    progress: Arc<TaskProgress>,
-    result: mpsc::Receiver<Result<MigrationOutcome>>,
+    candidates: VecDeque<Candidate>,
+    destination: PathBuf,
+    prompt: MessageBoxState,
+    logo: Option<egui::TextureHandle>,
+    size: Option<egui::Vec2>,
+    step: MigrationStep,
     start_launcher: Option<Box<dyn FnOnce(&egui::Context) -> Result<Launcher>>>,
     launcher: Option<Launcher>,
     close_requested: bool,
@@ -777,32 +1130,172 @@ pub(crate) struct MigrationApp {
 impl MigrationApp {
     pub(crate) fn start(
         ctx: &egui::Context,
-        candidate: Candidate,
+        candidates: VecDeque<Candidate>,
         destination: PathBuf,
         start_launcher: impl FnOnce(&egui::Context) -> Result<Launcher> + 'static,
-    ) -> Result<Self> {
-        let wake = ctx.clone();
-        let progress = TaskProgress::new(
-            "Migrating launcher data",
-            Arc::new(move || wake.request_repaint()),
-        );
-        progress.set_abortable(true, true);
-        let (tx, result) = mpsc::channel();
-        let worker = progress.clone();
-        thread::Builder::new()
-            .name("profile-migration".into())
-            .spawn(move || {
-                let outcome = super::run_guarded(|| migrate(&candidate, &destination, &worker));
-                worker.finish();
-                let _ = tx.send(outcome);
-            })?;
-        Ok(Self {
-            progress,
-            result,
+    ) -> Self {
+        Launcher::configure_fonts(ctx, &Preferences::default().console_font);
+        Launcher::apply_startup_theme(ctx, &super::theme::ThemeRegistry::default());
+        Self {
+            candidates,
+            destination,
+            prompt: MessageBoxState::default(),
+            logo: Artwork::load_svg_toned(
+                ctx,
+                "migration-logo",
+                include_bytes!("../../assets/app-icon.svg"),
+                SvgTone::Normal,
+            ),
+            size: None,
+            step: MigrationStep::Offer,
             start_launcher: Some(Box::new(start_launcher)),
             launcher: None,
             close_requested: false,
-        })
+        }
+    }
+
+    fn begin_copy(&mut self, ctx: &egui::Context, candidate: Candidate) -> Result<()> {
+        let wake = ctx.clone();
+        let progress = TaskProgress::new(PROGRESS_TITLE, Arc::new(move || wake.request_repaint()));
+        progress.set_abortable(true, true);
+        let (tx, result) = mpsc::channel();
+        let worker = progress.clone();
+        let destination = self.destination.clone();
+        let retry = matches!(self.step, MigrationStep::Failed(_));
+        worker.set_status("Scanning files...");
+        thread::Builder::new()
+            .name("profile-migration".into())
+            .spawn(move || {
+                let outcome = super::run_guarded(|| {
+                    // A previous publication may have left a rollback journal.
+                    if retry {
+                        recover_publications(&destination)?;
+                    }
+                    ensure!(candidate.has_config(), "The original launcher configuration is unavailable. Check the source folder and try again.");
+                    migrate(&candidate, &destination, &worker)
+                });
+                let _ = tx.send(outcome);
+                worker.finish();
+            })?;
+        self.step = MigrationStep::Copying {
+            dialog: Box::new(ProgressDialogUiState::new(progress)),
+            result,
+        };
+        self.size = None;
+        ctx.send_viewport_cmd(ViewportCommand::Title(message_viewport_title(
+            PROGRESS_TITLE,
+        )));
+        Ok(())
+    }
+
+    fn resize(&mut self, ctx: &egui::Context, size: egui::Vec2) {
+        if self.size != Some(size) {
+            self.size = Some(size);
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        }
+    }
+
+    fn show_prompt(&mut self, ctx: &egui::Context, step: MigrationStep) {
+        self.step = step;
+        self.prompt = MessageBoxState::default();
+        ctx.send_viewport_cmd(ViewportCommand::Title(message_viewport_title(PROMPT_TITLE)));
+        ctx.request_repaint();
+    }
+
+    fn update_migration(&mut self, ctx: &egui::Context) -> Option<MigrationOutcome> {
+        if let MigrationStep::Copying { dialog, result } = &mut self.step {
+            if ctx.input(|input| input.viewport().close_requested()) {
+                self.close_requested = true;
+                dialog.progress.abort();
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
+            let outcome = match result.try_recv() {
+                Ok(outcome) => outcome,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Err(anyhow::anyhow!("Migration worker stopped unexpectedly"))
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    let size = show_startup_progress(ctx, dialog);
+                    if self.size.is_none() {
+                        self.resize(ctx, size);
+                    }
+                    return None;
+                }
+            };
+            if self.close_requested {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return None;
+            }
+            let next = match outcome {
+                Ok(outcome) => return Some(outcome),
+                Err(_) if dialog.progress.is_cancelled() => MigrationStep::Offer,
+                Err(error) => MigrationStep::Failed(error),
+            };
+            self.show_prompt(ctx, next);
+            return None;
+        }
+
+        let Some(candidate) = self.candidates.front() else {
+            return Some(MigrationOutcome {
+                old_accounts: false,
+            });
+        };
+        let failure = match &self.step {
+            MigrationStep::Failed(error) => Some(error),
+            _ => None,
+        };
+        // Dismissing an error must not implicitly accept Quick Setup.
+        if failure.is_some()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.show_prompt(ctx, MigrationStep::Offer);
+            return None;
+        }
+        let panel = egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(ctx.style().visuals.window_fill))
+            .show(ctx, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(ui.available_width());
+                    migration_prompt(
+                        ui,
+                        candidate,
+                        &self.destination,
+                        self.logo.as_ref(),
+                        &mut self.prompt,
+                        failure,
+                    )
+                })
+            })
+            .inner;
+        if let Some(answer) = panel.inner {
+            // Keep the candidate at the front until the user explicitly skips
+            // it. Retry must never switch to another discovered launcher.
+            if answer == MigrationChoice::Copy {
+                if let Err(error) = self.begin_copy(ctx, candidate.clone()) {
+                    self.show_prompt(ctx, MigrationStep::Failed(error));
+                }
+            } else if failure.is_some() {
+                return Some(MigrationOutcome {
+                    old_accounts: false,
+                });
+            } else {
+                if let Err(error) = ini::write_atomic(
+                    &candidate.marker(&self.destination),
+                    b"Migration declined\n",
+                ) {
+                    log::warn!("Could not save migration reminder setting: {error:#}");
+                }
+                self.candidates.pop_front();
+                self.prompt = MessageBoxState::default();
+            }
+            ctx.request_repaint();
+        } else {
+            self.resize(
+                ctx,
+                egui::vec2(PROGRESS_WIDTH, panel.response.rect.height().ceil()),
+            );
+        }
+        None
     }
 }
 
@@ -812,80 +1305,38 @@ impl App for MigrationApp {
             launcher.update(ctx, frame);
             return;
         }
-        if ctx.input(|input| input.viewport().close_requested()) {
-            self.close_requested = true;
-            self.progress.abort();
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        }
-        let result = match self.result.try_recv() {
-            Ok(result) => Some(result),
-            Err(mpsc::TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!(
-                "Migration worker stopped unexpectedly"
-            ))),
-            Err(mpsc::TryRecvError::Empty) => None,
-        };
-        if let Some(result) = result {
-            if self.close_requested {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                return;
-            }
-            let Some(start) = self.start_launcher.take() else {
-                return;
-            };
-            match start(ctx) {
-                Ok(mut launcher) => {
-                    match result {
-                        Ok(outcome) if outcome.old_accounts => launcher.show_error_box(
-                            "Accounts require sign-in", super::MessageBoxIcon::Information,
-                            "The old account format is preserved in accounts-old.json. Sign in again to use these accounts."),
-                        Err(error) if !self.progress.is_cancelled() => launcher.show_error(error.context("Launcher data migration")),
-                        _ => {}
-                    }
-                    self.launcher = Some(launcher);
-                }
-                Err(error) => {
-                    rfd::MessageDialog::new()
-                        .set_title("Could not open launcher data")
-                        .set_level(rfd::MessageLevel::Error)
-                        .set_description(format!("{error:#}"))
-                        .show();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            }
-            ctx.request_repaint();
+        let Some(outcome) = self.update_migration(ctx) else {
             return;
+        };
+        let Some(start) = self.start_launcher.take() else {
+            return;
+        };
+        match start(ctx) {
+            Ok(mut launcher) => {
+                let mut main = super::default_main_window().with_resizable(true);
+                if let Some(saved) = launcher.preferences.native_windows.get("main") {
+                    main = saved.apply(main);
+                }
+                for command in initial_window().patch(main).0 {
+                    ctx.send_viewport_cmd(command);
+                }
+                if outcome.old_accounts {
+                    launcher.show_error_box(
+                        "Accounts require sign-in", super::MessageBoxIcon::Information,
+                        "The old account format is preserved in accounts-old.json. Sign in again to use these accounts.");
+                }
+                self.launcher = Some(launcher);
+            }
+            Err(error) => {
+                rfd::MessageDialog::new()
+                    .set_title("Could not open launcher data")
+                    .set_level(rfd::MessageLevel::Error)
+                    .set_description(format!("{error:#}"))
+                    .show();
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
         }
-        let snapshot = self.progress.snapshot();
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(32.0);
-                ui.heading(&snapshot.title);
-                ui.add_space(20.0);
-                ui.label(&snapshot.status);
-                ui.add_space(12.0);
-                if let Some(total) = snapshot.total.filter(|total| *total > 0) {
-                    let ratio = snapshot.current as f32 / total as f32;
-                    ui.add(
-                        egui::ProgressBar::new(ratio.clamp(0.0, 1.0))
-                            .show_percentage()
-                            .desired_width(360.0),
-                    );
-                } else {
-                    ui.spinner();
-                }
-                ui.add_space(16.0);
-                if ui
-                    .add_enabled(
-                        snapshot.can_abort && !snapshot.cancelled,
-                        egui::Button::new(tr("Cancel")),
-                    )
-                    .clicked()
-                {
-                    self.progress.abort();
-                }
-            });
-        });
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        ctx.request_repaint();
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
@@ -899,6 +1350,505 @@ impl App for MigrationApp {
 mod tests {
     use super::*;
     use crate::instances::Store;
+
+    fn migration_frame(
+        app: &mut MigrationApp,
+        ctx: &egui::Context,
+        key: Option<egui::Key>,
+    ) -> Option<MigrationOutcome> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                app.size
+                    .unwrap_or_else(|| initial_window().inner_size.unwrap()),
+            )),
+            events: key
+                .into_iter()
+                .map(|key| egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut result = None;
+        let _ = ctx.run(input, |ctx| result = app.update_migration(ctx));
+        result
+    }
+
+    fn dialog_frame(
+        app: &mut MigrationApp,
+        ctx: &egui::Context,
+        key: Option<egui::Key>,
+    ) -> Result<()> {
+        ensure!(
+            migration_frame(app, ctx, key).is_none(),
+            "Unexpected handoff to launcher"
+        );
+        Ok(())
+    }
+
+    fn finish_attempt(
+        app: &mut MigrationApp,
+        ctx: &egui::Context,
+    ) -> Result<Option<MigrationOutcome>> {
+        let MigrationStep::Copying { dialog, .. } = &app.step else {
+            anyhow::bail!("No migration started");
+        };
+        let start = Instant::now();
+        while !dialog.progress.is_finished() {
+            ensure!(start.elapsed().as_secs() < 15, "Migration timed out");
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Ok(migration_frame(app, ctx, None))
+    }
+
+    #[test]
+    fn retry_keeps_the_source_and_rescans_before_handoff() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (candidate, target, _) = source_profile(temp.path())?;
+        let other = Candidate {
+            name: "MultiMC",
+            root: temp.path().join("MultiMC"),
+        };
+        let ctx = egui::Context::default();
+        let mut app = MigrationApp::start(
+            &ctx,
+            [candidate.clone(), other].into(),
+            target.clone(),
+            |_| unreachable!(),
+        );
+        let blocked = candidate.root.join("assets");
+        fs::write(&blocked, b"not a folder")?;
+        let mut previous = None;
+        for _ in 0..2 {
+            dialog_frame(&mut app, &ctx, None)?;
+            dialog_frame(&mut app, &ctx, Some(egui::Key::Enter))?;
+            let MigrationStep::Copying { dialog, .. } = &app.step else {
+                anyhow::bail!("Expected a fresh copy attempt");
+            };
+            if let Some(old) = previous.replace(dialog.progress.clone()) {
+                assert!(!Arc::ptr_eq(&old, &dialog.progress));
+            }
+            assert!(finish_attempt(&mut app, &ctx)?.is_none());
+            assert!(matches!(app.step, MigrationStep::Failed(_)));
+            assert_eq!(app.candidates.front().unwrap().root, candidate.root);
+            assert!(!candidate.marker(&target).exists());
+            assert!(fs::read_dir(&target)?.next().is_none());
+        }
+        fs::remove_file(&blocked)?;
+        fs::create_dir(&blocked)?;
+        fs::write(blocked.join("added-after-failure"), b"new")?;
+        dialog_frame(&mut app, &ctx, None)?;
+        dialog_frame(&mut app, &ctx, Some(egui::Key::Enter))?;
+        assert!(finish_attempt(&mut app, &ctx)?.is_some());
+        assert_eq!(fs::read(target.join("assets/added-after-failure"))?, b"new");
+        assert!(candidate.marker(&target).is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn disconnected_worker_allows_explicit_setup_without_marking_migration_complete() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let (candidate, target, _) = source_profile(temp.path())?;
+        let ctx = egui::Context::default();
+        let mut app = MigrationApp::start(
+            &ctx,
+            [candidate.clone()].into(),
+            target.clone(),
+            |_| unreachable!(),
+        );
+        let (tx, result) = mpsc::channel();
+        drop(tx);
+        app.step = MigrationStep::Copying {
+            dialog: Box::new(ProgressDialogUiState::new(TaskProgress::noop())),
+            result,
+        };
+        dialog_frame(&mut app, &ctx, None)?;
+        assert!(matches!(app.step, MigrationStep::Failed(_)));
+        dialog_frame(&mut app, &ctx, None)?;
+        let compact = app.size.unwrap();
+        app.prompt.details_expanded = true;
+        dialog_frame(&mut app, &ctx, None)?;
+        assert!(app.size.unwrap().y > compact.y);
+        let x = if cfg!(target_os = "macos") {
+            compact.x - 180.0
+        } else {
+            compact.x - 65.0
+        };
+        let pos = egui::pos2(x, compact.y - 25.0);
+        assert!(click_prompt(&mut app, &ctx, pos).is_some());
+        assert!(!candidate.marker(&target).exists());
+        assert!(!populated(&target));
+        Ok(())
+    }
+
+    fn click_prompt(
+        app: &mut MigrationApp,
+        ctx: &egui::Context,
+        pos: egui::Pos2,
+    ) -> Option<MigrationOutcome> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                app.size.unwrap(),
+            )),
+            events: std::iter::once(egui::Event::PointerMoved(pos))
+                .chain([true, false].map(|pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                }))
+                .collect(),
+            ..Default::default()
+        };
+        let mut result = None;
+        let _ = ctx.run(input, |ctx| result = app.update_migration(ctx));
+        result
+    }
+
+    #[test]
+    fn folder_toggle_opens_both_paths_and_collapses_without_starting_a_copy() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (candidate, target, _) = source_profile(temp.path())?;
+        let ctx = egui::Context::default();
+        let mut app =
+            MigrationApp::start(&ctx, [candidate].into(), target.clone(), |_| unreachable!());
+        dialog_frame(&mut app, &ctx, None)?;
+        let compact = app.size.unwrap();
+        // Click the left side of the footer, which stays in place when expanded.
+        let pos = egui::pos2(35.0, compact.y - 25.0);
+        for expand in [true, false] {
+            assert!(click_prompt(&mut app, &ctx, pos).is_none());
+            assert_eq!(app.prompt.details_expanded, expand);
+            dialog_frame(&mut app, &ctx, None)?;
+            if expand {
+                assert!(app.size.unwrap().y > compact.y + 90.0);
+            } else {
+                assert_eq!(app.size, Some(compact));
+            }
+            assert!(matches!(app.step, MigrationStep::Offer));
+            assert!(!populated(&target));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn startup_dialog_requires_consent_and_advances_to_next_launcher() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (candidate, target, _) = source_profile(temp.path())?;
+        let other = Candidate {
+            name: "PolyMC",
+            root: temp.path().join("PolyMC"),
+        };
+        let ctx = egui::Context::default();
+        let mut app = MigrationApp::start(
+            &ctx,
+            [other.clone(), candidate.clone()].into(),
+            target.clone(),
+            |_| unreachable!(),
+        );
+        dialog_frame(&mut app, &ctx, None)?;
+        assert!(matches!(app.step, MigrationStep::Offer));
+        assert!(!populated(&target));
+        assert!(app.size.unwrap().y < 300.0);
+        dialog_frame(&mut app, &ctx, Some(egui::Key::Escape))?;
+        assert!(other.marker(&target).is_file());
+        assert!(!candidate.marker(&target).exists());
+        dialog_frame(&mut app, &ctx, None)?;
+        dialog_frame(&mut app, &ctx, Some(egui::Key::Enter))?;
+        assert!(finish_attempt(&mut app, &ctx)?.is_some());
+        assert!(target.join("prism-rust.json").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn startup_progress_uses_prism_abort_and_shortens_unicode_paths() -> Result<()> {
+        let ctx = egui::Context::default();
+        let mut app =
+            MigrationApp::start(&ctx, VecDeque::new(), PathBuf::new(), |_| unreachable!());
+        let (_tx, rx) = mpsc::channel();
+        let progress = TaskProgress::noop();
+        progress.set_abortable(true, true);
+        app.step = MigrationStep::Copying {
+            dialog: Box::new(ProgressDialogUiState::new(progress.clone())),
+            result: rx,
+        };
+        let path = format!("instances/{}/level.dat", "世界".repeat(40));
+        let status = copy_status(Path::new(&path));
+        assert!(status.starts_with("Copying instances/"));
+        assert!(status.ends_with("/level.dat…"));
+        assert_eq!(status.chars().count(), 59);
+        progress.set_status("Scanning files...");
+        dialog_frame(&mut app, &ctx, None)?;
+        let fixed = app.size.unwrap();
+        let mut previous = None;
+        for (name, details) in [
+            (
+                format!("Copying\ninstances/\n{status}"),
+                "4.62 GiB / 11.90 GiB\n458.61 MiB /s (16 s)",
+            ),
+            (
+                "Copying options.txt…".to_owned(),
+                "1 MiB / 2 MiB\n1 MiB /s (1 s)",
+            ),
+            (status, ""),
+        ] {
+            progress.set_status(name);
+            progress.set_details(details);
+            progress.set_progress(1, Some(2));
+            dialog_frame(&mut app, &ctx, None)?;
+            dialog_frame(&mut app, &ctx, None)?;
+            assert_eq!(app.size, Some(fixed));
+            let MigrationStep::Copying { dialog, .. } = &app.step else {
+                unreachable!()
+            };
+            let abort = ctx.read_response(dialog.abort_button_id.unwrap()).unwrap();
+            let gap = fixed.y - abort.rect.bottom();
+            assert!((7.0..=9.0).contains(&gap), "bottom gap: {gap}");
+            if let Some(rect) = previous.replace(abort.rect) {
+                assert_eq!(rect, abort.rect);
+            }
+        }
+        dialog_frame(&mut app, &ctx, Some(egui::Key::Escape))?;
+        assert!(progress.is_cancelled());
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_copy_preserves_empty_files_and_reports_exact_byte_count() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let payload = temp.path().join("payload");
+        fs::create_dir(&payload)?;
+        let mut items = Vec::new();
+        let mut total = 0;
+        for n in 0..12 {
+            let relative = PathBuf::from(format!("file-{n}"));
+            let source = temp.path().join(&relative);
+            fs::write(&source, vec![n as u8; n * 50_000])?;
+            let metadata = source.metadata()?;
+            total += metadata.len();
+            items.push(CopyItem {
+                source,
+                relative,
+                length: metadata.len(),
+                modified: metadata.modified().ok(),
+                runtime_log: false,
+            });
+        }
+        let progress = TaskProgress::noop();
+        copy_items(&items, &payload, &progress)?;
+        let snap = progress.snapshot();
+        assert_eq!((snap.current, snap.total), (total, Some(total)));
+        for file in &items {
+            assert_eq!(
+                fs::read(&file.source)?,
+                fs::read(payload.join(&file.relative))?
+            );
+        }
+        // A conflicting staged path must never be truncated by a worker.
+        fs::write(payload.join("file-0"), b"keep")?;
+        assert!(copy_items(&items, &payload, &progress).is_err());
+        assert_eq!(fs::read(payload.join("file-0"))?, b"keep");
+        let second = temp.path().join("second");
+        fs::create_dir(&second)?;
+        fs::write(&items[0].source, b"changed")?;
+        assert!(copy_items(&items, &second, &progress).is_err());
+        assert!(!progress.is_cancelled());
+        Ok(())
+    }
+
+    // Change the source deterministically between enumeration and the first copy.
+    fn on_copy_start(change: impl Fn() + Send + Sync + 'static) -> Arc<TaskProgress> {
+        let watch = Arc::new(std::sync::OnceLock::<std::sync::Weak<TaskProgress>>::new());
+        let handle = watch.clone();
+        let changed = AtomicBool::new(false);
+        let progress = TaskProgress::with_wake(Arc::new(move || {
+            if let Some(task) = watch.get().and_then(std::sync::Weak::upgrade)
+                && task.snapshot().status.starts_with("Copying ")
+                && !changed.swap(true, Ordering::Relaxed)
+            {
+                change();
+            }
+        }));
+        handle.set(Arc::downgrade(&progress)).unwrap();
+        progress
+    }
+
+    #[test]
+    fn migration_survives_an_active_minecraft_log() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (candidate, target, external) = source_profile(temp.path())?;
+        let relative = Path::new("instances/Migrated world/minecraft/logs/latest.log");
+        let log = candidate.root.join(relative);
+        fs::create_dir_all(log.parent().unwrap())?;
+        fs::write(&log, b"started\n")?;
+        let legacy = Path::new("External modpack/.minecraft/logs/debug.log");
+        let debug = external.join(legacy);
+        fs::create_dir_all(debug.parent().unwrap())?;
+        fs::write(&debug, b"previous contents")?;
+        let rotated = candidate.root.join("logs/old.log");
+        let source = log.clone();
+        let progress = on_copy_start(move || {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&source)
+                .unwrap()
+                .write_all(b"running\n")
+                .unwrap();
+            fs::write(&debug, b"new").unwrap();
+            fs::remove_file(&rotated).unwrap();
+        });
+        migrate(&candidate, &target, &progress)?;
+        assert_eq!(fs::read(log)?, b"started\nrunning\n");
+        assert_eq!(fs::read(target.join(relative))?, b"started\n");
+        let prefs = Preferences::read(&target)?;
+        assert_eq!(
+            fs::read(target.join(&prefs.additional_instance_dirs[0]).join(legacy))?,
+            b"new"
+        );
+        assert!(!target.join("imported-logs/old.log").exists());
+        assert_eq!(
+            fs::read(target.join("instances/Migrated world/minecraft/saves/World/level.dat"))?,
+            b"world fixture"
+        );
+        let snap = progress.snapshot();
+        assert_eq!(Some(snap.current), snap.total);
+        Ok(())
+    }
+
+    #[test]
+    fn changing_a_log_inside_a_world_still_stops_migration() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (candidate, target, _) = source_profile(temp.path())?;
+        let file = candidate
+            .root
+            .join("instances/Migrated world/minecraft/saves/World/logs/latest.log");
+        fs::create_dir_all(file.parent().unwrap())?;
+        fs::write(&file, b"before")?;
+        let progress = on_copy_start(move || fs::write(&file, b"changed").unwrap());
+        let error = migrate(&candidate, &target, &progress)
+            .err()
+            .context("Expected migration failure")?;
+        let message = format!("{error:#}");
+        assert!(message.contains("File changed during migration"));
+        assert_eq!(message.matches("latest.log").count(), 1);
+        assert!(!message.contains(r"\\?\"));
+        assert!(fs::read_dir(target)?.next().is_none());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sharing_violation_on_an_active_log_does_not_block_migration() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir()?;
+        let (candidate, target, _) = source_profile(temp.path())?;
+        let log = candidate.root.join("logs/old.log");
+        let _lock = fs::OpenOptions::new().read(true).share_mode(0).open(log)?;
+        migrate(&candidate, &target, &TaskProgress::noop())?;
+        assert!(!target.join("imported-logs/old.log").exists());
+        assert!(target.join("prism-rust.json").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_during_copy_discards_staged_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (candidate, target, _) = source_profile(temp.path())?;
+        let data = candidate.root.join("libraries/large.jar");
+        fs::write(&data, vec![42; 2 << 20])?;
+        let handle = Arc::new(std::sync::OnceLock::<std::sync::Weak<TaskProgress>>::new());
+        let watch = handle.clone();
+        let progress = TaskProgress::with_wake(Arc::new(move || {
+            if let Some(task) = watch.get().and_then(std::sync::Weak::upgrade)
+                && !task.is_cancelled()
+                && task.snapshot().current > 0
+            {
+                task.abort();
+            }
+        }));
+        handle.set(Arc::downgrade(&progress)).unwrap();
+        assert!(migrate(&candidate, &target, &progress).is_err());
+        assert!(progress.is_cancelled());
+        assert!(fs::read_dir(&target)?.next().is_none());
+        assert_eq!(fs::read(data)?, vec![42; 2 << 20]);
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn rejects_links_outside_the_selected_data() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (candidate, target, _) = source_profile(temp.path())?;
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside)?;
+        fs::write(outside.join("unrelated"), b"untouched")?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, candidate.root.join("libraries/link"))?;
+        #[cfg(windows)]
+        {
+            // Directory junctions are reparse points and need no symlink privilege.
+            let result = std::process::Command::new("cmd.exe")
+                .current_dir(temp.path())
+                .args([
+                    "/D",
+                    "/C",
+                    "mklink",
+                    "/J",
+                    r"PrismLauncher\libraries\link",
+                    "outside",
+                ])
+                .output()?;
+            assert!(result.status.success(), "mklink /J failed: {result:?}");
+        }
+        let error = migrate(&candidate, &target, &TaskProgress::noop())
+            .err()
+            .context("Migration followed an unselected directory")?;
+        assert!(
+            error
+                .to_string()
+                .contains("outside the selected launcher data")
+        );
+        assert!(fs::read_dir(&target)?.next().is_none());
+        assert_eq!(fs::read(outside.join("unrelated"))?, b"untouched");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "local filesystem benchmark, run with --ignored --nocapture"]
+    fn benchmark_profile_migration() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (candidate, _, _) = source_profile(temp.path())?;
+        let objects = candidate.root.join("assets/objects");
+        for bucket in 0..64 {
+            let folder = objects.join(format!("{bucket:02x}"));
+            fs::create_dir_all(&folder)?;
+            for index in 0..64 {
+                fs::write(folder.join(format!("{index:040x}")), [index as u8; 4096])?;
+            }
+        }
+        fs::write(
+            candidate.root.join("libraries/large.jar"),
+            vec![42; 64 << 20],
+        )?;
+        for _ in 0..3 {
+            let target = tempfile::tempdir_in(temp.path())?;
+            let start = std::time::Instant::now();
+            migrate(&candidate, target.path(), &TaskProgress::noop())?;
+            eprintln!("Profile migration took {:?}", start.elapsed());
+            assert_eq!(
+                fs::read(target.path().join("libraries/large.jar"))?,
+                vec![42; 64 << 20]
+            );
+        }
+        Ok(())
+    }
 
     fn source_profile(parent: &Path) -> Result<(Candidate, PathBuf, PathBuf)> {
         let old = parent.join("PrismLauncher");
@@ -1108,7 +2058,7 @@ mod tests {
         fs::write(target.join("prism-rust.json"), preferences)?;
         assert!(!candidate.marker(&target).exists());
         assert!(discover(&target, &search).is_empty());
-        assert!(offer(&target)?.is_none());
+        assert!(offer(&target)?.is_empty());
         assert_eq!(fs::read(target.join("prism-rust.json"))?, preferences);
         assert!(candidate.root.join("prismlauncher.cfg").is_file());
 

@@ -23,6 +23,7 @@ log = { version = "0.4", features = ["std"] }
 md-5 = "0.10"
 qrcode = { version = "0.14", default-features = false }
 rand = "0.10"
+pcre2 = "0.2.11"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "http2", "json", "multipart", "rustls-tls-native-roots", "socks"] }
 resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
@@ -60,14 +61,21 @@ libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libloading = "0.8"
+raw-window-handle = "0.6"
+wayland-client = { version = "0.31", features = ["system", "dlopen"] }
+x11rb = { version = "0.13.2", features = ["randr"] }
 zbus = "5.19"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 muda = { version = "0.21.2", default-features = false }
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSWindow", "NSColor", "NSImage", "NSImageRep", "NSBitmapImageRep", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std", "NSApplication", "NSResponder", "NSWindow", "NSColor", "NSImage", "NSImageRep",
+    "NSBitmapImageRep", "objc2-core-foundation", "NSScreen", "NSGraphicsContext", "NSDragging", "NSEvent", "NSView",
+    "NSPasteboard", "NSDraggingItem", "NSDraggingSession", "NSWorkspace", "NSGraphics",
+] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFData", "CFError", "CFURL"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSAppleEventDescriptor", "NSAppleEventManager", "NSError", "NSFileManager", "NSString", "NSURL", "NSData", "NSDictionary", "objc2-core-services"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSAppleEventDescriptor", "NSAppleEventManager", "NSError", "NSFileManager", "NSString", "NSURL", "NSData", "NSDictionary", "objc2-core-services", "NSArray", "NSGeometry"] }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"

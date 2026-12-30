@@ -304,7 +304,7 @@ pub(super) fn search_input(ui: &mut Ui, search: &mut String, width: f32, hint: &
     egui::Frame::new()
         .fill(style.background.unwrap_or(base_bg))
         .stroke(border)
-        .corner_radius(style.radius.unwrap_or(2))
+        .corner_radius(style.radius.unwrap_or(egui::CornerRadius::same(2)))
         .inner_margin(Margin::symmetric(padding.x.clamp(0.0, 127.0) as i8, padding.y.clamp(0.0, 127.0) as i8))
         .show(ui, |ui| {
             ui.spacing_mut().interact_size.y = 17.0;

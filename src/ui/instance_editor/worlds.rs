@@ -492,9 +492,9 @@ impl Launcher {
         let mut triggered_refresh = false;
         let mut triggered_open_folder = false;
         let mut triggered_open_tools_settings = false;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         let mut dragged_folders = Vec::new();
-        let can_drag = cfg!(windows)
+        let can_drag = cfg!(any(windows, target_os = "macos", target_os = "linux"))
             && ui.is_enabled()
             && !is_running
             && self.active_progress.is_none()
@@ -611,7 +611,7 @@ impl Launcher {
                             clicked_row = Some((idx, world.folder_name.clone()));
                         }
                         table_has_focus |= row_resp.has_focus();
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                         if can_drag && row_resp.drag_started_by(egui::PointerButton::Primary) {
                             if is_sel {
                                 dragged_folders.extend(selected_indices.iter()
@@ -977,9 +977,15 @@ impl Launcher {
             );
         });
 
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         if !dragged_folders.is_empty() {
-            match crate::system::windows_file_drag::drag_folders(&dragged_folders) {
+            #[cfg(windows)]
+            use crate::system::windows_file_drag::drag_folders;
+            #[cfg(target_os = "macos")]
+            use crate::system::macos_file_drag::drag_folders;
+            #[cfg(target_os = "linux")]
+            let mut drag_folders = |folders: &[std::path::PathBuf]| self.file_drag.start(ui.ctx(), folders);
+            match drag_folders(&dragged_folders) {
                 Ok(()) => triggered_refresh = true,
                 Err(error) => self.show_error(error),
             }

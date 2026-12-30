@@ -608,12 +608,12 @@ impl ModpackBrowser {
         ui.separator();
         if let Some(body) = &pack.body {
             if !body.trim().is_empty() {
-                super::rich_text::render(ui, body);
+                super::rich_text::render_project_description(ui, body);
             } else {
-                super::rich_text::render(ui, &pack.description);
+                super::rich_text::render_project_description(ui, &pack.description);
             }
         } else {
-            super::rich_text::render(ui, &pack.description);
+            super::rich_text::render_project_description(ui, &pack.description);
         }
         if let Request::Failed(error) = &selection.details {
             ui.label(error);

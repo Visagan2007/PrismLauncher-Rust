@@ -12,7 +12,7 @@ use super::widgets::{
 
 const PROGRESS_MODAL_ID: &str = "progress-dialog";
 const RETRY_MODAL_ID: &str = "network-job-failed-dialog";
-const PROGRESS_WIDTH: f32 = 480.0;
+pub(super) const PROGRESS_WIDTH: f32 = 480.0;
 const CONTENT_MARGIN: Margin = Margin::symmetric(12, 10);
 const ROW_SPACING: f32 = 6.0;
 const CONTROL_HEIGHT: f32 = 24.0;
@@ -144,7 +144,7 @@ pub(in crate::ui) fn show_progress_dialog(
                     if panel_disabled {
                         ui.disable();
                     }
-                    show_progress_contents_inner(ui, vp_ctx, state, &snap, true, false);
+                    show_progress_contents_inner(ui, vp_ctx, state, &snap, true, false, StatusHeight::AtLeast(15.0));
                     if native && !panel_disabled {
                         let corner = vp_ctx.screen_rect().max;
                         let grip = egui::Rect::from_min_max(corner - vec2(12.0, 12.0), corner);
@@ -242,7 +242,7 @@ pub(in crate::ui) fn show_progress_dialog(
                     .show(ui, |ui| {
                         ui.set_width(modal_size.x - CONTENT_MARGIN.sum().x);
                         ui.set_min_height(modal_size.y - CONTENT_MARGIN.sum().y);
-                        show_progress_contents_inner(ui, ctx, state, &snap, true, false);
+                        show_progress_contents_inner(ui, ctx, state, &snap, true, false, StatusHeight::AtLeast(15.0));
                     });
 
                 let full_rect = inner_resp.response.rect;
@@ -321,7 +321,7 @@ fn resize_progress_viewport(
 fn minimum_progress_height(ctx: &Context, snap: &TaskSnapshot, window_width: f32) -> f32 {
     let width = window_width - CONTENT_MARGIN.sum().x;
     let color = ResolvedTheme::from_ctx(ctx).active.text;
-    let status = StatusRow::new(ctx, &snap.status, &snap.details, 12.5, color, width, 15.0);
+    let status = StatusRow::new(ctx, &snap.status, &snap.details, 12.5, color, width, StatusHeight::AtLeast(15.0));
     let mut height = CONTENT_MARGIN.sum().y + status.height + ROW_SPACING + CONTROL_HEIGHT;
     if snap.is_multi_step {
         height += ROW_SPACING + STEP_PANEL_MIN_HEIGHT;
@@ -340,6 +340,25 @@ fn progress_window_fill(theme: &ResolvedTheme) -> Color32 {
     }
 }
 
+/// A startup task occupies the root viewport before a main window exists.
+pub(super) fn show_startup_progress(ctx: &Context, state: &mut ProgressDialogUiState) -> Vec2 {
+    let snap = state.progress.ui_snapshot();
+    let theme = ResolvedTheme::from_ctx(ctx);
+    let margin = Margin::symmetric(12, 8);
+    // Reserve the same two rows for scanning, short paths and long filenames.
+    let height = (2.0 * ctx.fonts(|fonts| fonts.row_height(&FontId::proportional(12.5)))).ceil();
+    egui::CentralPanel::default()
+        .frame(
+            Frame::central_panel(&ctx.style())
+                .fill(progress_window_fill(&theme))
+                .inner_margin(margin),
+        )
+        .show(ctx, |ui| {
+            show_progress_contents_inner(ui, ctx, state, &snap, true, true, StatusHeight::TwoLines(height));
+        });
+    vec2(PROGRESS_WIDTH, margin.sum().y + height + 2.0 * (ROW_SPACING + CONTROL_HEIGHT))
+}
+
 #[cfg(test)]
 pub(in crate::ui) fn show_progress_contents(
     ui: &mut Ui,
@@ -348,7 +367,7 @@ pub(in crate::ui) fn show_progress_contents(
     snap: &TaskSnapshot,
     animate: bool,
 ) {
-    show_progress_contents_inner(ui, ctx, state, snap, animate, true);
+    show_progress_contents_inner(ui, ctx, state, snap, animate, true, StatusHeight::AtLeast(15.0));
 }
 
 fn show_progress_contents_inner(
@@ -358,6 +377,7 @@ fn show_progress_contents_inner(
     snap: &TaskSnapshot,
     animate: bool,
     handle_escape: bool,
+    status_height: StatusHeight,
 ) {
     if !snap.finished {
         ctx.request_repaint_after(Duration::from_millis(100));
@@ -369,7 +389,7 @@ fn show_progress_contents_inner(
 
     // 1. Top Status Row
     let total_w = ui.available_width();
-    StatusRow::new(ctx, &snap.status, &snap.details, 12.5, theme.active.text, total_w, 15.0)
+    StatusRow::new(ctx, &snap.status, &snap.details, 12.5, theme.active.text, total_w, status_height)
         .show(ui, total_w, false);
 
     // 2. Global progress bar
@@ -496,6 +516,11 @@ fn show_transfer_list(ui: &mut Ui, ctx: &Context, snap: &TaskSnapshot, theme: &R
         });
 }
 
+enum StatusHeight {
+    AtLeast(f32),
+    TwoLines(f32),
+}
+
 struct StatusRow {
     status: Arc<egui::Galley>,
     details: Option<Arc<egui::Galley>>,
@@ -510,7 +535,7 @@ impl StatusRow {
         font_size: f32,
         color: Color32,
         width: f32,
-        min_height: f32,
+        sizing: StatusHeight,
     ) -> Self {
         ctx.fonts(|fonts| {
             let font = FontId::proportional(font_size);
@@ -520,6 +545,9 @@ impl StatusRow {
                     details.to_owned(), font.clone(), color, width * 0.55,
                 );
                 job.halign = Align::RIGHT;
+                if matches!(sizing, StatusHeight::TwoLines(_)) {
+                    job.wrap.max_rows = 2;
+                }
                 let galley = fonts.layout_job(job);
                 status_width -= galley.size().x.ceil() + 8.0;
                 galley
@@ -528,9 +556,16 @@ impl StatusRow {
                 tr(status).into_owned(), font, color, status_width.max(1.0),
             );
             job.wrap.break_anywhere = status.starts_with("Requesting http");
+            if matches!(sizing, StatusHeight::TwoLines(_)) {
+                job.wrap.max_rows = 2;
+                job.wrap.break_anywhere = true;
+            }
             let status = fonts.layout_job(job);
             let details_height = details.as_ref().map_or(0.0, |galley| galley.size().y);
-            let height = min_height.max(status.size().y).max(details_height).ceil();
+            let height = match sizing {
+                StatusHeight::AtLeast(min) => min.max(status.size().y).max(details_height).ceil(),
+                StatusHeight::TwoLines(height) => height,
+            };
             Self { status, details, height }
         })
     }
@@ -568,7 +603,7 @@ fn render_subtask_row(
         Frame::new().inner_margin(margin).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let width = ui.available_width();
-            StatusRow::new(ctx, &step.status, &step.details, 11.0, theme.active.text, width, 13.0)
+            StatusRow::new(ctx, &step.status, &step.details, 11.0, theme.active.text, width, StatusHeight::AtLeast(13.0))
                 .show(ui, width, true);
             prism_progress_bar(ui, ctx, step.total.map(|t| (step.current, t)), 20.0, 11.0, animate);
         });

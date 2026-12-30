@@ -414,6 +414,7 @@ pub(super) fn fetch_manifest(client: &Client) -> Result<VersionManifest> {
     fetch_json(client, &version_manifest_url()).context("Parse Minecraft version catalog")
 }
 
+#[cfg(test)]
 pub(super) fn version_details(
     client: &Client,
     root: &Path,
@@ -435,7 +436,11 @@ pub(super) fn version_details_with_cache_policy(
     let url = super::assets_libs::parse_download_url(&version_manifest_url())?;
     let official = || mojang_version_details(client, &url, root, id, cancelled, cache_only);
     let meta = if cache_only { MetaClient::cached_only(root) } else { MetaClient::with_cache(root, false) };
-    let prism = || meta.fetch_catalog_component("net.minecraft", id, Some(cancelled), |body| parse_prism_version(body, id));
+    let decode = |body: &[u8]| parse_prism_game_profile(body, id);
+    let finish = |profile| finish_prism_game_profile(profile, |alias| {
+        resolve_legacy_asset_index(client, root, id, alias, cancelled, cache_only)
+    });
+    let prism = || meta.fetch_catalog_component("net.minecraft", id, Some(cancelled), decode).and_then(finish);
     // An explicit Mojang server still controls the base profile for that catalog.
     if std::env::var_os("PRISM_MOJANG_MANIFEST_URL").is_some_and(|url| !url.is_empty()) {
         return match official() {
@@ -461,7 +466,7 @@ pub(super) fn version_details_with_cache_policy(
         Err(official_error) => {
             check_cancelled(cancelled)?;
             if cache_only && meta.has_legacy_component_cache() {
-                return meta.fetch_verified_component("net.minecraft", id, Some(cancelled), |body| parse_prism_version(body, id))
+                return meta.fetch_verified_component("net.minecraft", id, Some(cancelled), decode).and_then(finish)
                     .with_context(|| format!("Minecraft {id} is unavailable in the cached Prism and Mojang catalogs: {prism_error:#}; {official_error:#}"));
             }
             Err(official_error).with_context(|| format!("Read the verified Prism profile for Minecraft {id}: {prism_error:#}"))
@@ -496,9 +501,43 @@ pub(super) fn mojang_version_details(
     Ok(details)
 }
 
+/// Resolve an old asset ID to a descriptor from Mojang metadata verified
+/// against the official version manifest. A version name alone does not
+/// guarantee that its asset index has the same ID.
+pub(super) fn resolve_legacy_asset_index(
+    client: &Client,
+    root: &Path,
+    game_version: &str,
+    alias: &str,
+    cancelled: &AtomicBool,
+    cache_only: bool,
+) -> Result<AssetIndexDownload> {
+    segment(alias)?;
+    if alias == "legacy" {
+        return super::assets_libs::legacy_asset_descriptor(alias);
+    }
+    let url = super::assets_libs::parse_download_url(&version_manifest_url())?;
+    let read = |version| mojang_version_details(client, &url, root, version, cancelled, cache_only);
+    if let Ok(profile) = read(game_version)
+        && profile.asset_index.id == alias
+    {
+        return Ok(profile.asset_index);
+    }
+    check_cancelled(cancelled)?;
+    if alias != game_version {
+        let profile = read(alias).with_context(|| format!("Resolve verified asset index {alias}"))?;
+        ensure!(profile.asset_index.id == alias,
+            "Minecraft {alias} provides asset index {} instead of {alias}", profile.asset_index.id);
+        return Ok(profile.asset_index);
+    }
+    anyhow::bail!("No matching verified asset index for {alias}")
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PrismGameProfile {
+    #[serde(flatten)]
+    extras: serde_json::Map<String, serde_json::Value>,
     format_version: u32,
     uid: String,
     version: String,
@@ -507,7 +546,8 @@ struct PrismGameProfile {
     main_class: Option<String>,
     applet_class: Option<String>,
     main_jar: PrismGameJar,
-    asset_index: AssetIndexDownload,
+    asset_index: Option<AssetIndexDownload>,
+    assets: Option<String>,
     #[serde(default)]
     libraries: Vec<Library>,
     #[serde(default)]
@@ -528,11 +568,33 @@ struct PrismGameJar {
     downloads: LibraryDownloads,
 }
 
+#[cfg(test)]
 pub(super) fn parse_prism_version(body: &[u8], expected_id: &str) -> Result<VersionDetails> {
-    let mut profile: PrismGameProfile = serde_json::from_slice(body)
+    finish_prism_game_profile(parse_prism_game_profile(body, expected_id)?, super::assets_libs::legacy_asset_descriptor)
+}
+
+fn parse_prism_game_profile(body: &[u8], expected_id: &str) -> Result<PrismGameProfile> {
+    use crate::instances::components::{component_main_jar, normalize_legacy_component};
+    let mut raw: serde_json::Value = serde_json::from_slice(body).context("Read the Prism Minecraft profile")?;
+    normalize_legacy_component(&mut raw);
+    if raw.get("mainJar").is_none() && let Some(jar) = component_main_jar(&raw) {
+        raw["mainJar"] = jar;
+    }
+    let profile: PrismGameProfile = serde_json::from_value(raw)
         .context("Read the Prism Minecraft profile")?;
     ensure!(profile.format_version == 1 && profile.uid == "net.minecraft" && profile.version == expected_id,
         "Unexpected Prism Minecraft metadata identity");
+    Ok(profile)
+}
+
+fn finish_prism_game_profile(
+    mut profile: PrismGameProfile,
+    resolve_assets: impl FnOnce(&str) -> Result<AssetIndexDownload>,
+) -> Result<VersionDetails> {
+    let asset_index = match profile.asset_index.take() {
+        Some(index) => index,
+        None => resolve_assets(profile.assets.as_deref().context("Prism profile has no asset index")?)?,
+    };
     let client = profile.main_jar.downloads.artifact.context("Prism Minecraft profile has no client download")?.file;
     let lwjgl = profile.requires.into_iter().find_map(|entry| {
         let kind = RuntimeKind::from_uid(&entry.uid).filter(|kind| kind.is_lwjgl())?;
@@ -554,7 +616,7 @@ pub(super) fn parse_prism_version(body: &[u8], expected_id: &str) -> Result<Vers
         kind: profile.kind,
         main_class,
         java_version,
-        asset_index: profile.asset_index,
+        asset_index,
         downloads: GameDownloads { client },
         libraries: profile.libraries,
         arguments: None,
@@ -562,6 +624,8 @@ pub(super) fn parse_prism_version(body: &[u8], expected_id: &str) -> Result<Vers
         logging: profile.logging.map(|client| Logging { client }),
         prism: PrismLaunchMetadata {
             resolved: true,
+            extras: profile.extras,
+            loader: None,
             lwjgl,
             applet_class: profile.applet_class,
             java_majors: profile.compatible_java_majors,
@@ -601,6 +665,8 @@ fn manifest_cache_mode(cache_only: bool) -> CacheMode {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PrismLoaderProfile {
+    #[serde(flatten)]
+    extras: serde_json::Map<String, serde_json::Value>,
     format_version: u32,
     uid: String,
     version: String,
@@ -619,9 +685,12 @@ pub(super) fn resolve_loader_profile(
     version: &str, cancelled: &AtomicBool, cache_only: bool,
 ) -> Result<LoaderProfile> {
     let meta = if cache_only { MetaClient::cached_only(root) } else { MetaClient::with_cache(root, false) };
-    let profile = meta.fetch_catalog_component(loader.uid(), version, Some(cancelled), |body| {
-        parse_prism_loader(body, loader, minecraft, version)
-    });
+    let parse = |body: &[u8]| parse_prism_loader(body, loader, minecraft, version);
+    let profile = if cache_only && meta.has_legacy_component_cache() {
+        meta.fetch_verified_component(loader.uid(), version, Some(cancelled), parse)
+    } else {
+        meta.fetch_catalog_component(loader.uid(), version, Some(cancelled), parse)
+    };
     match profile {
         Ok(profile) => Ok(profile),
         Err(error) => {
@@ -636,23 +705,25 @@ pub(super) fn resolve_loader_profile(
 }
 
 fn parse_prism_loader(body: &[u8], loader: MinecraftLoader, minecraft: &str, version: &str) -> Result<LoaderProfile> {
-    let raw: PrismLoaderProfile = serde_json::from_slice(body).context("Parse Prism loader profile")?;
+    let mut value: serde_json::Value = serde_json::from_slice(body).context("Parse Prism loader profile")?;
+    crate::instances::components::normalize_legacy_component(&mut value);
+    let raw: PrismLoaderProfile = serde_json::from_value(value).context("Parse Prism loader profile")?;
     ensure!(raw.format_version == 1 && raw.uid == loader.uid() && raw.version == version,
         "Unexpected Prism loader metadata identity");
     for requirement in raw.requires.iter().filter(|requirement| requirement.uid == "net.minecraft") {
         ensure!(requirement.exact().is_none_or(|required| required == minecraft),
             "Prism loader profile requires a different Minecraft version");
     }
+    let mut extras = raw.extras;
+    extras.insert("mainClass".into(), serde_json::json!(raw.main_class));
+    extras.insert("+jvmArgs".into(), serde_json::json!(raw.jvm_args));
+    extras.insert("+tweakers".into(), serde_json::json!(raw.tweakers));
     let mut profile = LoaderProfile {
+        extras,
         inherits_from: minecraft.to_owned(),
         main_class: raw.main_class,
         libraries: raw.libraries,
-        arguments: Arguments {
-            jvm: raw.jvm_args.into_iter().map(Argument::Simple).collect(),
-            game: raw.tweakers.into_iter().flat_map(|tweaker| {
-                [Argument::Simple("--tweakClass".into()), Argument::Simple(tweaker)]
-            }).collect(),
-        },
+        arguments: Arguments::default(),
     };
     for requirement in &raw.requires {
         if let Some(mapping) = RuntimeKind::from_uid(&requirement.uid).filter(|kind| !kind.is_lwjgl())
@@ -881,6 +952,7 @@ pub(super) fn build_liteloader_profile(
     }
 
     let profile = LoaderProfile {
+        extras: Default::default(),
         inherits_from: game_version.to_owned(),
         main_class,
         libraries,

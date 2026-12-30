@@ -405,7 +405,7 @@ fn show_details(ui: &mut Ui, request: &Request<TechnicPackDetails>) -> bool {
             }
             if !details.description.is_empty() {
                 ui.separator();
-                super::rich_text::render(ui, &details.description);
+                super::rich_text::render_pack_description(ui, &details.description);
             }
             false
         }
