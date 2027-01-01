@@ -412,7 +412,7 @@ impl Launcher {
                 let (service, base) = if wizard.keep_legacy_paste {
                     ("0x0.st", wizard.original_legacy_paste.as_str())
                 } else {
-                    ("mclo.gs", "https://api.mclo.gs")
+                    ("mclo.gs", "")
                 };
                 prefs.pastebin_service = service.to_owned();
                 prefs.pastebin_base_url = base.to_owned();

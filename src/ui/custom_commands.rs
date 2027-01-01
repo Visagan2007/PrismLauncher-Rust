@@ -137,12 +137,20 @@ mod tests {
 
         let updated = LaunchCommands {
             wrapper: "changed".into(),
+            pre_load: "load".into(),
+            post_exit: "exit".into(),
             ..command
         };
         store.set_launch_commands(&instance, Some(&updated))?;
         assert!(!settings.instance_commands_allow(&instance.id, &updated));
+        assert_eq!(instance.launch_overrides()?.commands.as_ref(), Some(&updated));
         store.set_launch_commands(&instance, None)?;
         assert!(instance.launch_overrides()?.commands.is_none());
+        let config = std::fs::read_to_string(instance.path.join("instance.cfg"))?;
+        assert!(config.contains("OverrideCommands=false"));
+        for key in ["PreLoadCommand", "PreLaunchCommand", "WrapperCommand", "PostExitCommand"] {
+            assert!(!config.contains(key), "Inactive field {key} is still saved");
+        }
         Ok(())
     }
 }

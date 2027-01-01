@@ -17,7 +17,9 @@ pub(in crate::ui) struct VersionPageState {
     dirty: bool,
     pub(super) deps_sync_attempted: Option<PathBuf>,
     deps_sync_error: Option<String>,
-    pub(super) deps_sync_in_flight: Option<PathBuf>,
+    deps_sync_in_flight: Option<u64>,
+    pub(super) waiting_for_graph: bool,
+    reload_queued: bool,
     pub(super) change_version: Option<ChangeVersionModal>,
     pub(super) install_loader: Option<InstallLoaderModal>,
     pub(super) add_empty: Option<NewComponentModal>,
@@ -40,21 +42,37 @@ impl VersionPageState {
     }
 
     pub(in crate::ui) fn invalidate_with_deps(&mut self) {
-        self.cached_at = None;
-        self.dirty = true;
+        self.invalidate();
+        self.waiting_for_graph = true;
         self.deps_sync_attempted = None;
         self.deps_sync_error = None;
     }
 
-    pub(in crate::ui) fn finish_deps_sync(&mut self, instance_path: &Path, error: Option<String>) {
-        if self.deps_sync_in_flight.as_deref() == Some(instance_path) {
-            self.deps_sync_in_flight = None;
+    fn begin_deps_sync(&mut self, path: &Path, id: u64) {
+        self.deps_sync_in_flight = Some(id);
+        self.deps_sync_attempted = Some(path.to_owned());
+    }
+
+    pub(in crate::ui) fn finish_deps_sync(&mut self, id: u64, error: Option<String>) -> bool {
+        if self.deps_sync_in_flight != Some(id) {
+            return false;
         }
-        self.deps_sync_attempted = Some(instance_path.to_path_buf());
+        self.deps_sync_in_flight = None;
+        // An edit during the lookup invalidated its snapshot. Resolve again on the next frame.
+        if self.deps_sync_attempted.is_none() {
+            return false;
+        }
+        self.waiting_for_graph = false;
         self.deps_sync_error = error;
+        self.invalidate();
+        true
     }
 
     pub(super) fn refresh_with_caches(&mut self, instance: &Instance, caches: &mut EditorTabCaches) {
+        // The version edit and the dependency resolver write the manifest separately.
+        if self.waiting_for_graph {
+            return;
+        }
         let mmc_stamp = file_stamp_parts(&instance.path.join("mmc-pack.json"));
         let patches_stamp = patches_dir_stamp(&instance.path.join("patches"));
 
@@ -451,18 +469,22 @@ impl Launcher {
 
     pub(super) fn spawn_deps_sync(&mut self, ctx: &Context, instance: &Instance, explicit_reload: bool) {
         if self.editor_page_state.version_page.deps_sync_in_flight.is_some() {
+            self.editor_page_state.version_page.reload_queued |= explicit_reload;
             return;
         }
-        self.editor_page_state.version_page.deps_sync_in_flight = Some(instance.path.clone());
+        let id = self.next_request_id();
+        let page = &mut self.editor_page_state.version_page;
+        page.begin_deps_sync(&instance.path, id);
+        let explicit_reload = std::mem::take(&mut page.reload_queued) || explicit_reload;
         let store = self.store.clone();
         let instance = instance.clone();
-        let (path, tx, ctx) = (instance.path.clone(), self.tx.clone(), ctx.clone());
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
         thread::spawn(move || {
             let result = super::run_guarded(|| {
                 crate::instances::components::resolve_instance_dependencies(&store, &instance, explicit_reload)
             });
             let _ = tx.send(Event::VersionDepsResolved {
-                instance_path: path,
+                id,
                 explicit_reload,
                 result,
             });
@@ -486,18 +508,28 @@ impl Launcher {
         let cache_error = page.cache_error.clone().or_else(|| {
             attempted.then(|| page.deps_sync_error.clone()).flatten()
         });
-        if !attempted && comps.iter().any(|component| component.enabled) {
+        let waiting = page.waiting_for_graph;
+        if !attempted && (waiting || comps.iter().any(|component| component.enabled)) {
             self.spawn_deps_sync(ui.ctx(), instance, false);
         }
-
-        if self
-            .editor_selected_component
-            .is_some_and(|i| i >= comps.len())
-        {
-            self.editor_selected_component = None;
+        if waiting {
+            ui.centered_and_justified(|ui| ui.spinner());
+            return;
         }
-        if self.editor_selected_component.is_none() && !comps.is_empty() {
-            self.editor_selected_component = Some(0);
+
+        let filter_lower = self.editor_search.to_ascii_lowercase();
+        let visible_indices: Vec<usize> = comps
+            .iter()
+            .enumerate()
+            .filter(|(_, component)| {
+                filter_lower.is_empty()
+                    || contains_ignore_ascii_case(&component.name, &filter_lower)
+                    || contains_ignore_ascii_case(&component.version_display(), &filter_lower)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if self.editor_selected_component.is_some_and(|i| !visible_indices.contains(&i)) {
+            self.editor_selected_component = None;
         }
 
         let mc_version = comps
@@ -515,19 +547,6 @@ impl Launcher {
             .as_ref()
             .map(component_info_frame)
             .unwrap_or_default();
-
-        let filter_lower = self.editor_search.to_ascii_lowercase();
-        let visible_indices: Vec<usize> = comps
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
-                filter_lower.is_empty()
-                    || contains_ignore_ascii_case(&c.name, &filter_lower)
-                    || contains_ignore_ascii_case(&c.version_display(), &filter_lower)
-                    || contains_ignore_ascii_case(&c.uid, &filter_lower)
-            })
-            .map(|(i, _)| i)
-            .collect();
 
         #[derive(Clone, Copy)]
         enum VersionAction {
@@ -968,8 +987,12 @@ impl Launcher {
             }
             Some(VersionAction::Remove(idx)) => {
                 if let Some(c) = comps.get(idx) {
-                    self.editor_page_state.version_page.confirm_remove =
-                        Some((idx, c.name.clone(), MessageBoxState::default()));
+                    if c.is_custom {
+                        self.editor_page_state.version_page.confirm_remove =
+                            Some((idx, c.name.clone(), MessageBoxState::default()));
+                    } else {
+                        self.remove_version_component(instance, idx);
+                    }
                 }
             }
             Some(VersionAction::Customize(idx)) => {
@@ -997,7 +1020,8 @@ impl Launcher {
             }
             Some(VersionAction::AddJarMods) => {
                 if let Some(files) = rfd::FileDialog::new()
-                    .add_filter("Jar Mod", &["zip", "jar"])
+                    .set_title(tr("Select jar mods").as_ref())
+                    .add_filter("Minecraft.jar mods", &["zip", "jar"])
                     .pick_files()
                 {
                     let mut ok_count = 0;
@@ -1015,7 +1039,8 @@ impl Launcher {
             }
             Some(VersionAction::ReplaceMainJar) => {
                 if let Some(file) = rfd::FileDialog::new()
-                    .add_filter("Minecraft Jar", &["jar"])
+                    .set_title(tr("Select jar").as_ref())
+                    .add_filter("Minecraft.jar replacement", &["jar"])
                     .pick_file()
                 {
                     match crate::instances::replace_minecraft_jar(&instance.path, &file) {
@@ -1029,7 +1054,8 @@ impl Launcher {
             }
             Some(VersionAction::AddAgents) => {
                 if let Some(files) = rfd::FileDialog::new()
-                    .add_filter("Java Agent", &["jar"])
+                    .set_title(tr("Select agents").as_ref())
+                    .add_filter("Java agents", &["jar"])
                     .pick_files()
                 {
                     match self.store.add_java_agents(instance, &files) {
@@ -1050,7 +1076,8 @@ impl Launcher {
             }
             Some(VersionAction::ImportComponents) => {
                 if let Some(files) = rfd::FileDialog::new()
-                    .add_filter("Component JSON", &["json"])
+                    .set_title(tr("Select components").as_ref())
+                    .add_filter("Components", &["json"])
                     .pick_files()
                 {
                     match self.store.import_component_files(instance, &files) {
@@ -1080,6 +1107,14 @@ impl Launcher {
                 self.flash = "Reloading instance components…".into();
             }
             Some(VersionAction::DownloadAll) => {
+                if !self.accounts.iter().any(Account::owns_minecraft) {
+                    self.show_error_box(
+                        "Error",
+                        MessageBoxIcon::Critical,
+                        "Cannot download Minecraft or update instances unless you have at least one account added.\nPlease add a Microsoft account.",
+                    );
+                    return;
+                }
                 if can_download && self.instance_downloads.insert(instance.id.clone()) {
                     self.flash = "Downloading instance files…".into();
                     let progress = self.begin_active_progress(
@@ -1124,6 +1159,17 @@ impl Launcher {
             &mc_version,
             ui.is_enabled(),
         );
+    }
+
+    fn remove_version_component(&mut self, instance: &Instance, index: usize) {
+        match self.store.remove_component(instance, index) {
+            Ok(()) => {
+                self.editor_selected_component = None;
+                self.editor_page_state.version_page.invalidate_with_deps();
+                self.reload();
+            }
+            Err(error) => self.show_error(error),
+        }
     }
 
     fn resolve_loader_conflict_action(
@@ -1213,9 +1259,9 @@ impl Launcher {
             self.editor_page_state.version_page.confirm_remove.take()
         {
             let body = format!(
-                "You are about to remove \"{name}\" from this instance.\nThis may break dependent components.\n\nAre you sure?"
+                "You are about to remove \"{name}\".\nThis is permanent and will completely remove the custom component.\n\nAre you sure?"
             );
-            let spec = MessageBoxSpec::warning("confirm_remove_component", "Confirm Deletion", body)
+            let spec = MessageBoxSpec::warning("confirm_remove_component", "Confirm Removal", body)
                 .with_buttons([MessageButton::yes(), MessageButton::no()])
                 .with_default("no");
             match show_embedded_message_modal_with_enabled(
@@ -1231,13 +1277,7 @@ impl Launcher {
                         Some((idx, name, msg_state));
                 }
                 MessageBoxResult::Triggered("yes") => {
-                    match self.store.remove_component(instance, idx) {
-                        Ok(()) => {
-                            self.editor_page_state.version_page.invalidate();
-                            self.reload();
-                        }
-                        Err(error) => self.show_error(error),
-                    }
+                    self.remove_version_component(instance, idx);
                 }
                 MessageBoxResult::Triggered(_) | MessageBoxResult::Closed => {}
             }
@@ -2099,6 +2139,114 @@ mod tests {
     }
 
     #[test]
+    fn fabric_upgrade_never_shows_a_mixed_component_graph() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned())?;
+        let instance = store.create("Fabric upgrade", "", "1.20.1", "grass")?;
+        let manifest = instance.path.join("mmc-pack.json");
+        let write_graph = |mc: &str, lwjgl: &str| -> Result<()> {
+            let pack = serde_json::json!({"formatVersion":1,"components":[
+                {"uid":"org.lwjgl3","version":lwjgl,"dependencyOnly":true},
+                {"uid":"net.minecraft","version":mc,"important":true},
+                {"uid":"net.fabricmc.intermediary","version":mc,"dependencyOnly":true,
+                 "cachedVersion":mc,"cachedRequires":[{"uid":"net.minecraft","equals":mc}]},
+                {"uid":"net.fabricmc.fabric-loader","version":"0.20.1",
+                 "cachedVersion":"0.20.1","cachedRequires":[{"uid":"net.fabricmc.intermediary"}]}
+            ]});
+            std::fs::write(&manifest, serde_json::to_vec(&pack)?)?;
+            Ok(())
+        };
+        write_graph("1.20.1", "3.3.1")?;
+        let mut caches = EditorTabCaches::default();
+        let mut page = VersionPageState::default();
+        page.refresh_with_caches(&instance, &mut caches);
+        page.begin_deps_sync(&instance.path, 1);
+        store.set_component_version(&instance, "net.minecraft", "26.4.1", true)?;
+        page.invalidate_with_deps();
+        page.refresh_with_caches(&instance, &mut caches);
+        assert_eq!(page.cached[1].version, "1.20.1", "published a partially resolved graph");
+        assert!(!page.finish_deps_sync(1, Some("superseded lookup".into())));
+        assert!(page.deps_sync_attempted.is_none());
+        assert!(page.deps_sync_error.is_none());
+        write_graph("26.4.1", "3.4.3-mojang")?;
+        page.begin_deps_sync(&instance.path, 2);
+        assert!(!page.finish_deps_sync(1, None));
+        assert!(page.finish_deps_sync(2, None));
+        page.refresh_with_caches(&instance, &mut caches);
+        assert_eq!(
+            page.cached.iter().map(|row| row.version.as_str()).collect::<Vec<_>>(),
+            ["3.4.3-mojang", "26.4.1", "26.4.1", "0.20.1"]
+        );
+        assert!(page.cached.iter().all(|row| row.severity == ComponentSeverity::Good));
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        launcher.editor_page_state.version_page = page;
+        launcher.editor_selected_component = Some(2);
+        launcher.editor_search = "fabric".into();
+        let render = |launcher: &mut Launcher| {
+            ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    launcher.editor_version_tab(ui, &instance, 850.0, 540.0);
+                });
+            })
+        };
+        let output = render(&mut launcher);
+        let labels = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert!(labels.contains(&"Fabric Loader"));
+        assert!(!labels.contains(&"Intermediary Mappings"));
+        launcher.editor_search.clear();
+        let _ = render(&mut launcher);
+        assert!(launcher.editor_selected_component.is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses official Prism metadata for the audited Fabric upgrade"]
+    fn live_fabric_upgrade_refreshes_the_editor_without_input() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned())?;
+        let instance = store.create_with_loader(
+            "Upgrade", "", "1.20.1", "grass",
+            Some(("net.fabricmc.fabric-loader", "0.20.1")), None,
+        )?;
+        crate::instances::components::resolve_instance_dependencies(&store, &instance, false)?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        let render = |launcher: &mut Launcher| {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                launcher.events(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    launcher.editor_version_tab(ui, &instance, 850.0, 540.0);
+                });
+            });
+        };
+        render(&mut launcher);
+        assert_eq!(launcher.editor_page_state.version_page.cached[2].version, "1.20.1");
+        launcher.store.set_component_version(&instance, "net.minecraft", "26.4.1", true)?;
+        launcher.editor_page_state.version_page.invalidate_with_deps();
+        launcher.spawn_deps_sync(&ctx, &instance, false);
+        let start = Instant::now();
+        while launcher.editor_page_state.version_page.waiting_for_graph {
+            assert!(start.elapsed().as_secs() < 60, "dependency sync timed out");
+            thread::sleep(std::time::Duration::from_millis(30));
+            render(&mut launcher);
+        }
+        let page = &launcher.editor_page_state.version_page;
+        assert!(page.deps_sync_error.is_none(), "{:?}", page.deps_sync_error);
+        for rows in [&page.cached, &load_instance_components(&instance)?] {
+            assert_eq!(
+                rows.iter().map(|row| row.version.as_str()).collect::<Vec<_>>(),
+                ["3.4.3-mojang", "26.4.1", "26.4.1", "0.20.1"]
+            );
+            assert!(rows.iter().all(|row| row.severity == ComponentSeverity::Good));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn version_components_cache_invalidates_when_patch_file_changes_in_place() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Store::new(dir.path().to_owned())?;
@@ -2122,6 +2270,48 @@ mod tests {
         )?;
         page.refresh_with_caches(&instance, &mut caches);
         assert_eq!(page.cached[0].version, "1.21.4-custom");
+        Ok(())
+    }
+
+    #[test]
+    fn customized_lwjgl_keeps_version_choice_and_removal_warning() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().to_owned())?;
+        let instance = store.create("Custom LWJGL", "", "1.21.1", "default")?;
+        store.set_component_version(&instance, "org.lwjgl3", "3.3.3", false)?;
+        let patches = instance.path.join("patches");
+        std::fs::create_dir_all(&patches)?;
+        let patch = patches.join("org.lwjgl3.json");
+        let contents = br#"{"uid":"org.lwjgl3","name":"LWJGL 3","version":"3.3.3","libraries":[]}"#;
+        std::fs::write(&patch, contents)?;
+        let comps = load_instance_components(&instance)?;
+        let component = comps.iter().find(|c| c.uid == "org.lwjgl3").context("LWJGL component")?;
+        assert!(component.is_custom && component.is_version_changeable() && component.is_revertible());
+        assert!(!component.is_customizable());
+        let ctx = Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        launcher.editor_page_state.version_page.confirm_remove =
+            Some((component.index, component.name.clone(), MessageBoxState::default()));
+        let mut frame = |events| ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+            launcher.render_version_subdialogs_with_enabled(ctx, &instance, &comps, "1.21.1", true);
+        });
+        let _ = frame(vec![]);
+        let out = frame(vec![]);
+        assert!(crate::ui::shell_tests::collect_all_texts(&out).iter().any(|(text, _)|
+            text.contains("permanent and will completely remove the custom component")));
+        let no = crate::ui::shell_tests::find_label_recursive(&out, "No")?;
+        for pressed in [true, false] {
+            let _ = frame(vec![egui::Event::PointerMoved(no), egui::Event::PointerButton {
+                pos: no, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert!(launcher.editor_page_state.version_page.confirm_remove.is_none());
+        launcher.store.set_component_version(&instance, "org.lwjgl3", "3.3.4", false)?;
+        assert_eq!(std::fs::read(&patch)?, contents);
+        launcher.store.revert_component(&instance, component.index)?;
+        let reverted = load_instance_components(&instance)?;
+        assert!(reverted.iter().any(|c| c.uid == "org.lwjgl3" && c.version == "3.3.4" && !c.is_custom));
         Ok(())
     }
 

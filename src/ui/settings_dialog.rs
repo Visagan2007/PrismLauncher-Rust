@@ -1,7 +1,39 @@
 use crate::ui::localization::tr;
 use super::*;
 use super::instance_path_warning::{self, FolderChoice};
-use crate::curseforge::{FlameFilters, FlameSort};
+
+fn folder_picker_options(root: &Path, field: &str, current: &str) -> (&'static str, PathBuf) {
+    let title = match field {
+        "Instances:" => "Instance Folder",
+        "Instance Template:" => "Instance Template Folder",
+        "Instance Icons:" => "Icons Folder",
+        "Mods (Quick Access):" => "Mods Folder",
+        "Auto Downloaded Java:" => "Java Folder",
+        "Skins:" => "Skins Folder",
+        "Downloads:" => "Downloads Folder",
+        _ => "Additional Instance Folder",
+    };
+    let start = root.join(current.trim());
+    (title, crate::instances::components::strip_windows_verbatim(start))
+}
+
+fn settings_folder_path(root: &Path, selected: &Path) -> String {
+    use crate::instances::components::strip_windows_verbatim;
+    let root = strip_windows_verbatim(root.to_owned());
+    let selected = strip_windows_verbatim(selected.to_owned());
+    let display = |path: &Path| path.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
+    if let Ok(relative) = selected.strip_prefix(&root) {
+        return if relative.as_os_str().is_empty() { ".".to_owned() } else { display(relative) };
+    }
+    // Upstream FS::NormalizePath also relativizes siblings sharing the profile name prefix.
+    if display(&selected).starts_with(&display(&root))
+        && let Some(parent) = root.parent()
+        && let Ok(relative) = selected.strip_prefix(parent)
+    {
+        return format!("../{}", display(relative));
+    }
+    display(&selected)
+}
 
 pub(in crate::ui) enum SettingsMessageModal {
     ConfirmInstanceFolder {
@@ -470,29 +502,27 @@ impl Launcher {
                 "Check for updates automatically",
             );
             ui.add_space(2.0);
-            ui.add_enabled_ui(self.preferences.check_updates, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(tr("How Often?"));
-                    let mut hours = self.preferences.effective_update_interval_hours();
-                    if settings_spinbox(
-                        ui,
-                        &mut hours,
-                        SpinboxSpec {
-                            label: "Update interval",
-                            range: 0..=168,
-                            width: 136.0,
-                            prefix: "Every ",
-                            suffix: " hours",
-                            zero_label: Some("On Launch"),
-                            ..Default::default()
-                        },
-                    ) {
-                        self.preferences.set_update_interval_hours(hours);
-                    }
-                })
-                .response
-                .on_hover_text(tr("Checks on every launch. Set to 0 to turn off repeat checks while the launcher is open."));
-            });
+            ui.horizontal(|ui| {
+                ui.label(tr("How Often?"));
+                let mut hours = self.preferences.effective_update_interval_hours();
+                if settings_spinbox(
+                    ui,
+                    &mut hours,
+                    SpinboxSpec {
+                        label: "Update interval",
+                        range: 0..=168,
+                        width: 136.0,
+                        prefix: "Every ",
+                        suffix: " hours",
+                        zero_label: Some("On Launch"),
+                        ..Default::default()
+                    },
+                ) {
+                    self.preferences.set_update_interval_hours(hours);
+                }
+            })
+            .response
+            .on_hover_text(tr("Checks on every launch. Set to 0 to turn off repeat checks while the launcher is open."));
         });
         ui.add_space(8.0);
         settings_group_box(ui, "Folders", |ui| {
@@ -510,12 +540,14 @@ impl Launcher {
                     }
                     ui.add_sized([field_w, 22.0], egui::TextEdit::singleline(path)).labelled_by(label_id);
                     if ui.add_sized([btn_w, 22.0], egui::Button::new(tr("Browse"))).clicked()
-                        && let Some(picked) = rfd::FileDialog::new().pick_folder()
                     {
-                        if primary {
-                            return Some(picked);
+                        let (title, start) = folder_picker_options(&self.store.root, label, path);
+                        if let Some(picked) = rfd::FileDialog::new().set_title(tr(title)).set_directory(start).pick_folder() {
+                            if primary {
+                                return Some(picked);
+                            }
+                            *path = settings_folder_path(&self.store.root, &picked);
                         }
-                        *path = picked.to_string_lossy().into_owned();
                     }
                     None
                 }).inner
@@ -616,7 +648,8 @@ impl Launcher {
                         self.preferences.additional_instance_dirs.remove(idx);
                     }
                     if ui.add(egui::Button::new(tr("Add")).min_size(vec2(75.0, 22.0))).clicked()
-                        && let Some(picked) = rfd::FileDialog::new().pick_folder()
+                        && let Some(picked) = rfd::FileDialog::new()
+                            .set_title(tr("Additional Instance Folder")).set_directory(&self.store.root).pick_folder()
                     {
                         self.try_add_additional_instance_dir(&picked);
                     }
@@ -710,7 +743,7 @@ impl Launcher {
                     SpinboxSpec {
                         label: "Log history limit",
                         range: 0..=1_000_000,
-                        step: 1000,
+                        step: 10_000,
                         width: 136.0,
                         suffix: " lines",
                         ..Default::default()
@@ -1178,74 +1211,30 @@ impl Launcher {
                         });
                         ui.add_space(8.0);
                         settings_group_box(ui, "Native Libraries", |ui| {
-                            let label_w = 134.0_f32;
-                            let btn_w = 74.0_f32;
-                            let field_w = (ui.available_width() - label_w - btn_w - 14.0).max(100.0);
-                            let native_row = |ui: &mut Ui,
-                                              check_label: &str,
-                                              enabled: &mut bool,
-                                              path_label: &str,
-                                              path: &mut String,
-                                              hint: &str| {
-                                prism_checkbox(ui, enabled, check_label);
-                                ui.add_enabled_ui(*enabled, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.add_sized([label_w, 22.0], egui::Label::new(path_label));
-                                        ui.add_sized(
-                                            [field_w, 22.0],
-                                            egui::TextEdit::singleline(path).hint_text(hint),
-                                        );
-                                        if ui.add_sized([btn_w, 22.0], egui::Button::new(tr("Browse"))).clicked()
-                                            && let Some(picked) = rfd::FileDialog::new().pick_file()
-                                        {
-                                            *path = picked.to_string_lossy().into_owned();
-                                        }
-                                    });
-                                });
-                            };
-                            native_row(
+                            let prefs = &mut self.preferences;
+                            native_library_fields(
                                 ui,
-                                "Use system installation of GLFW",
-                                &mut self.preferences.use_native_glfw,
-                                "GLFW library path:",
-                                &mut self.preferences.glfw_path,
-                                "Path to GLFW library file",
-                            );
-                            ui.add_space(4.0);
-                            native_row(
-                                ui,
-                                "Use system installation of OpenAL",
-                                &mut self.preferences.use_native_openal,
-                                "OpenAL library path:",
-                                &mut self.preferences.openal_path,
-                                "Path to OpenAL library file",
-                            );
-                            ui.add_space(4.0);
-                            native_row(
-                                ui,
-                                "Use system installation of SDL",
-                                &mut self.preferences.use_native_sdl,
-                                "SDL library path:",
-                                &mut self.preferences.sdl_path,
-                                "Path to SDL library file",
+                                (&mut prefs.use_native_glfw, &mut prefs.glfw_path),
+                                (&mut prefs.use_native_openal, &mut prefs.openal_path),
+                                (&mut prefs.use_native_sdl, &mut prefs.sdl_path),
                             );
                         });
-                        ui.add_space(8.0);
-                        settings_group_box(ui, "Performance", |ui| {
-                            #[cfg(target_os = "linux")]
-                            {
+                        #[cfg(target_os = "linux")]
+                        {
+                            ui.add_space(8.0);
+                            settings_group_box(ui, "Performance", |ui| {
                                 prism_checkbox(ui, &mut self.preferences.enable_feral_gamemode, "Enable Feral GameMode");
                                 prism_checkbox(ui, &mut self.preferences.enable_mangohud, "Enable MangoHud");
-                            }
-                            prism_checkbox(
-                                ui,
-                                &mut self.preferences.use_discrete_gpu,
-                                "Use discrete GPU",
-                            )
-                            .on_hover_text(tr("Use the discrete GPU instead of the primary GPU."));
-                            prism_checkbox(ui, &mut self.preferences.use_zink, "Use Zink")
-                                .on_hover_text(tr("Use Zink, a Mesa OpenGL driver that implements OpenGL on top of Vulkan. Performance may vary depending on the situation."));
-                        });
+                                ui.add_enabled_ui(!self.preferences.use_zink, |ui| {
+                                    prism_checkbox(ui, &mut self.preferences.use_discrete_gpu, "Use discrete GPU")
+                                        .on_hover_text(tr("Use the discrete GPU instead of the primary GPU."));
+                                });
+                                ui.add_enabled_ui(!self.preferences.use_discrete_gpu, |ui| {
+                                    prism_checkbox(ui, &mut self.preferences.use_zink, "Use Zink")
+                                        .on_hover_text(tr("Use Zink, a Mesa OpenGL driver that implements OpenGL on top of Vulkan. Performance may vary depending on the situation."));
+                                });
+                            });
+                        }
                     });
                 }
                 MinecraftSubTab::CustomCommands => {
@@ -1592,13 +1581,7 @@ impl Launcher {
                 && self.account_runtime_state(account) != auth::AccountState::Working
         });
         let online = account.is_some_and(|account| account.account_type == auth::AccountType::Msa);
-        let skin_target = account.or_else(|| self.accounts.iter().find(|account| {
-            account.matches_key(&self.preferences.active_account)
-        }));
-        let skins_ready = skin_target.is_none_or(|account| {
-            !self.account_in_use(account)
-                && self.account_runtime_state(account) != auth::AccountState::Working
-        });
+        let skins_ready = account.is_some_and(|account| self.can_manage_skins(account));
         [
             (AddMicrosoft, "Add Microsoft", true),
             (AddOffline, "Add Offline", true),
@@ -1622,6 +1605,15 @@ impl Launcher {
                     self.show_offline_account_input = false;
                     self.start_msa_login(ctx, client_id, msa_login_dialog::MsaLoginContext::SettingsAccounts);
                 }
+            }
+            AddOffline if !self.accounts.iter().any(Account::owns_minecraft) => {
+                self.pending_settings_modal = Some(SettingsMessageModal::Notice {
+                    id: "settings-offline-account",
+                    title: "Error".into(),
+                    icon: MessageBoxIcon::Warning,
+                    body: "You must add a Microsoft account that owns Minecraft before you can add an offline account.\n\nIf you have lost your account you can contact Microsoft for support.".into(),
+                    state: MessageBoxState::default(),
+                });
             }
             AddOffline => self.show_offline_account_input = true,
             Refresh => {
@@ -1653,13 +1645,9 @@ impl Launcher {
             MoveUp => self.move_selected_account(-1),
             MoveDown => self.move_selected_account(1),
             ManageSkins => {
-                let target = key.or_else(|| {
-                    self.accounts.iter()
-                        .find(|acc| acc.matches_key(&self.preferences.active_account))
-                        .filter(|acc| !self.account_in_use(acc) && self.account_runtime_state(acc) != auth::AccountState::Working)
-                        .map(|acc| acc.account_key().to_owned())
-                });
-                self.open_skin_manager(ctx, target, true);
+                if account.is_some_and(|account| self.can_manage_skins(account)) {
+                    self.open_skin_manager(ctx, key, true);
+                }
             }
         }
     }
@@ -1954,16 +1942,6 @@ impl Launcher {
     pub(super) fn services_settings(&mut self, ui: &mut Ui) {
         settings_group_box(ui, "Pastebin Service", |ui| {
             ui.label(tr("Paste Service Type"));
-            let paste_changed_from_initial = self
-                .settings_initial_pastebin
-                .as_deref()
-                .is_some_and(|orig| orig != self.preferences.pastebin_service);
-            let default_base = match self.preferences.pastebin_service.as_str() {
-                "0x0.st" | "nullpointer" => "https://0x0.st",
-                "hastebin" => "https://hst.sh",
-                "paste.gg" => "https://paste.gg",
-                _ => "https://api.mclo.gs",
-            };
             egui::ComboBox::from_id_salt("paste_type")
                 .selected_text(&self.preferences.pastebin_service)
                 .width(160.0)
@@ -1980,12 +1958,26 @@ impl Launcher {
                 });
             ui.add_space(4.0);
             ui.label(tr("Base URL"));
-            ui.add(
-                egui::TextEdit::singleline(&mut self.preferences.pastebin_base_url)
-                    .hint_text(default_base)
-                    .desired_width(ui.available_width()),
-            );
-            if paste_changed_from_initial && !self.preferences.pastebin_base_url.trim().is_empty() {
+            let service = &self.preferences.pastebin_service;
+            let default_base = crate::services::mclogs::paste_endpoint(service)
+                .map_or("", |(base, _)| base);
+            let base = &mut self.preferences.pastebin_base_url;
+            let edited = ui.horizontal(|ui| {
+                let width = ui.available_width() - if base.is_empty() { 0.0 } else { 30.0 };
+                let changed = ui.add(egui::TextEdit::singleline(base)
+                    .hint_text(default_base).desired_width(width)).changed();
+                if !base.is_empty() && ui.small_button("×").on_hover_text(tr("Clear")).clicked() {
+                    base.clear();
+                    return true;
+                }
+                changed
+            }).inner;
+            if edited {
+                self.settings_initial_pastebin = Some(service.clone());
+            }
+            if self.settings_initial_pastebin.as_ref().is_some_and(|original| original != service)
+                && !base.trim().is_empty()
+            {
                 ui.add_space(2.0);
                 ui.label(
                     RichText::new(tr("Note: you probably want to change or clear the Base URL after changing the paste service type."))
@@ -2000,7 +1992,7 @@ impl Launcher {
             ui.add_space(2.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.preferences.metadata_server_url)
-                    .hint_text("https://meta.prismlauncher.org/v1/")
+                    .hint_text(crate::system::download_servers::METADATA)
                     .desired_width(ui.available_width()),
             );
         });
@@ -2010,7 +2002,7 @@ impl Launcher {
             ui.add_space(2.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.preferences.assets_server_url)
-                    .hint_text("https://resources.download.minecraft.net/")
+                    .hint_text(crate::system::download_servers::ASSETS)
                     .desired_width(ui.available_width()),
             );
         });
@@ -2020,7 +2012,7 @@ impl Launcher {
             ui.add_space(2.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.preferences.legacy_fml_libs_url)
-                    .hint_text("https://files.prismlauncher.org/fmllibs/")
+                    .hint_text(crate::system::download_servers::LEGACY_FML)
                     .desired_width(ui.available_width()),
             );
         });
@@ -2028,7 +2020,7 @@ impl Launcher {
         settings_group_box(ui, "User Agent", |ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.preferences.user_agent)
-                    .hint_text(tr("Use Default"))
+                    .hint_text(crate::build_config::user_agent())
                     .desired_width(ui.available_width()),
             );
             ui.add_space(2.0);
@@ -2036,10 +2028,28 @@ impl Launcher {
         });
         ui.add_space(8.0);
         settings_group_box(ui, "API Keys", |ui| {
+            ui.label(tr("Microsoft Authentication"));
+            let client_id = &mut self.preferences.msa_client_id_override;
+            let previous = client_id.clone();
+            let id = ui.next_auto_id();
+            let previous_state = egui::TextEdit::load_state(ui.ctx(), id);
+            if ui.add(egui::TextEdit::singleline(client_id)
+                .id(id)
+                .hint_text(tr("Use Default"))
+                .desired_width(ui.available_width())).changed()
+                && !crate::build_config::is_msa_client_id_prefix(client_id)
+            {
+                *client_id = previous;
+                if let Some(state) = previous_state {
+                    state.store(ui.ctx(), id);
+                }
+                ui.ctx().request_repaint();
+            }
+            ui.weak(tr("Note: you probably don't need to set this if logging in via Microsoft Authentication already works."));
+            ui.add_space(6.0);
             ui.label(tr("Modrinth"));
             ui.add(
                 egui::TextEdit::singleline(&mut self.preferences.modrinth_token)
-                    .password(true)
                     .hint_text(tr("Use None"))
                     .desired_width(ui.available_width()),
             );
@@ -2056,30 +2066,11 @@ impl Launcher {
 
             ui.label(tr("CurseForge"));
             let has_default_cf_key = crate::build_config::curseforge_api_key().is_some();
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let test = ui.add_enabled(
-                    !matches!(self.curseforge_key_check, Request::Loading(_)),
-                    egui::Button::new(tr("Test CurseForge Key")),
-                );
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.preferences.flame_key_override)
-                            .password(true)
-                            .hint_text(if has_default_cf_key {
-                                "Use Default"
-                            } else {
-                                "Enter your CurseForge API key"
-                            })
-                            .desired_width(ui.available_width()),
-                    )
-                    .changed()
-                {
-                    self.curseforge_key_check = Request::Idle;
-                }
-                if test.clicked() && !ui.is_sizing_pass() {
-                    self.test_curseforge_key(ui.ctx());
-                }
-            });
+            ui.add(
+                egui::TextEdit::singleline(&mut self.preferences.flame_key_override)
+                    .hint_text(tr(if has_default_cf_key { "Use Default" } else { "Enter your CurseForge API key" }))
+                    .desired_width(ui.available_width()),
+            );
             if has_default_cf_key {
                 ui.label(
                     RichText::new(tr("Note: you probably don't need to set this if CurseForge already works."))
@@ -2094,18 +2085,6 @@ impl Launcher {
                     tr("How to apply for a CurseForge API key"),
                     "https://support.curseforge.com/support/solutions/articles/9000208346-about-the-curseforge-api-and-how-to-apply-for-a-key",
                 );
-            }
-            match &self.curseforge_key_check {
-                Request::Idle => {}
-                Request::Loading(_) => {
-                    ui.label(tr("Checking CurseForge…"));
-                }
-                Request::Ready(()) => {
-                    ui.label(tr("CurseForge modpack search works with this key."));
-                }
-                Request::Failed(error) => {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
             }
             prism_checkbox(
                 ui,
@@ -2124,41 +2103,6 @@ impl Launcher {
                 RichText::new(tr("Note: you only need to set this to access private data."))
                     .color(ui.visuals().weak_text_color()),
             );
-            ui.add_space(6.0);
-            ui.label(tr("Microsoft Authentication"));
-            ui.add(
-                egui::TextEdit::singleline(&mut self.preferences.msa_client_id_override)
-                    .hint_text(tr("Use Default"))
-                    .desired_width(ui.available_width()),
-            );
-            ui.label(
-                RichText::new(tr("Client ID override for Microsoft Authentication (Azure App Registration UUID)."))
-                    .color(ui.visuals().weak_text_color()),
-            );
-            let msa_trimmed = self.preferences.msa_client_id_override.trim();
-            if !msa_trimmed.is_empty() && !crate::build_config::is_valid_msa_client_id(msa_trimmed) {
-                ui.colored_label(
-                    ui.visuals().error_fg_color,
-                    "Invalid Client ID: expected lowercase UUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).",
-                );
-            }
-        });
-    }
-
-    fn test_curseforge_key(&mut self, ctx: &Context) {
-        let client = match self.curseforge_client() {
-            Ok(client) => client,
-            Err(error) => {
-                self.curseforge_key_check = Request::Failed(format!("{error:#}"));
-                return;
-            }
-        };
-        self.curseforge_key_check = spawn_request(ctx, &self.tx, move |id| {
-            let result = run_guarded(|| {
-                client.search_packs("", FlameSort::Featured, &FlameFilters::default(), 0)?;
-                Ok(())
-            });
-            Event::CurseForgeKeyChecked(id, result)
         });
     }
 
@@ -2644,9 +2588,10 @@ impl Launcher {
 
     fn use_instance_dir(&mut self, choice: &FolderChoice) {
         match choice {
-            FolderChoice::Primary(path) => self.preferences.instances_folder = path.to_string_lossy().into_owned(),
+            FolderChoice::Primary(path) => self.preferences.instances_folder = settings_folder_path(&self.store.root, path),
             FolderChoice::Additional(path) => {
-                self.preferences.additional_instance_dirs.push(path.clone());
+                let display = settings_folder_path(&self.store.root, Path::new(path));
+                self.preferences.additional_instance_dirs.push(display);
                 self.selected_additional_inst_dir = Some(self.preferences.additional_instance_dirs.len() - 1);
             }
         }
@@ -2724,6 +2669,41 @@ fn paths_match(a: &Path, b: &Path) -> bool {
     } else {
         na == nb
     }
+}
+
+#[test]
+fn settings_folder_pickers_use_profile_relative_drafts_and_specific_titles() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let profile = root.path().join("audit");
+    let icons = profile.join("icons");
+    let extra = root.path().join("audit-extra");
+    fs::create_dir_all(&icons)?;
+    fs::create_dir_all(&extra)?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, Store::new(profile.clone())?);
+    let root = &launcher.store.root;
+    for (field, expected) in [
+        ("Instances:", "Instance Folder"),
+        ("Instance Template:", "Instance Template Folder"),
+        ("Instance Icons:", "Icons Folder"),
+        ("Mods (Quick Access):", "Mods Folder"),
+        ("Auto Downloaded Java:", "Java Folder"),
+        ("Skins:", "Skins Folder"),
+        ("Downloads:", "Downloads Folder"),
+    ] {
+        let (title, start) = folder_picker_options(root, field, "icons");
+        assert_eq!(title, expected);
+        assert_eq!(start.canonicalize()?, icons.canonicalize()?);
+        let (_, absolute) = folder_picker_options(root, field, &extra.to_string_lossy());
+        assert_eq!(absolute.canonicalize()?, extra.canonicalize()?);
+        assert_eq!(settings_folder_path(root, &start), "icons");
+    }
+    launcher.try_add_additional_instance_dir(&extra);
+    launcher.preferences.write(&profile)?;
+    let saved = Preferences::read(&profile)?;
+    assert_eq!(saved.additional_instance_dirs, ["../audit-extra"]);
+    assert_eq!(launcher.configured_folder(&saved.additional_instance_dirs[0], "instances").canonicalize()?, extra.canonicalize()?);
+    Ok(())
 }
 
 pub(in crate::ui) fn validate_additional_instance_dir(

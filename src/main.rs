@@ -363,7 +363,7 @@ mod tests {
     use std::ffi::OsString;
 
     #[test]
-    fn startup_launch_accepts_an_empty_account_list_with_or_without_an_offline_name() -> Result<()> {
+    fn startup_launch_without_accounts_requires_a_choice_unless_offline_name_is_explicit() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Store::new(dir.path().to_owned())?;
         let inst = store.create("Test Instance", "", "1.21.1", "grass")?;
@@ -384,8 +384,9 @@ mod tests {
             let started = launcher.test_launch_started();
             let blocked = launcher.test_has_dialog_or_error();
             launcher.test_cancel_and_wait_launch();
-            assert!(started, "expected {args:?} to start launch");
-            assert!(!blocked, "unexpected dialog or error for {args:?}");
+            let explicit = args.contains(&"--offline");
+            assert_eq!(started, explicit, "unexpected launch state for {args:?}");
+            assert_eq!(blocked, !explicit, "unexpected prompt state for {args:?}");
         }
         assert!(!dir.path().join("accounts.json").exists());
         Ok(())

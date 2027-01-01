@@ -29,19 +29,6 @@ const REVERTIBLE_META_UIDS: &[&str] = &[
     "com.mumfrey.liteloader",
 ];
 
-const CHANGEABLE_UIDS: &[&str] = &[
-    "net.minecraft",
-    "org.lwjgl3",
-    "org.lwjgl",
-    "net.fabricmc.intermediary",
-    "org.quiltmc.hashed",
-    "net.fabricmc.fabric-loader",
-    "org.quiltmc.quilt-loader",
-    "net.minecraftforge",
-    "net.neoforged",
-    "com.mumfrey.liteloader",
-];
-
 const ALL_LOADER_UIDS: &[&str] = &[
     "net.fabricmc.fabric-loader",
     "org.quiltmc.quilt-loader",
@@ -96,7 +83,9 @@ impl ProfileComponent {
     }
 
     pub fn is_version_changeable(&self) -> bool {
-        !self.is_custom && CHANGEABLE_UIDS.contains(&self.uid.as_str())
+        // A local patch overrides the resolved metadata until Revert. The
+        // underlying version is still selectable when the UID has a catalogue.
+        REVERTIBLE_META_UIDS.contains(&self.uid.as_str())
     }
 
     pub fn is_customizable(&self) -> bool {

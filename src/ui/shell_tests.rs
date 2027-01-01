@@ -136,7 +136,17 @@ fn accesskit_exposes_settings_pages_tabs_language_and_spin_buttons() -> Result<(
     assert_eq!(accessibility_node(&general, Role::Tab, "General")?.1.is_selected(), Some(true));
     accessibility_node(&general, Role::Group, "Folders")?;
     let (language, _) = accessibility_node(&general, Role::Tab, "Language")?;
-    accessibility_node(&general, Role::Button, "Increase Log history limit")?;
+    let (increase, _) = accessibility_node(&general, Role::Button, "Increase Log history limit")?;
+    launcher.preferences.console_max_lines = 100_000;
+    render(&mut launcher, &mut page, vec![action(increase)]);
+    assert_eq!(launcher.preferences.console_max_lines, 110_000);
+    launcher.preferences.check_updates = false;
+    launcher.preferences.set_update_interval_hours(0);
+    let manual = render(&mut launcher, &mut page, vec![]);
+    let (increase, _) = accessibility_node(&manual, Role::Button, "Increase Update interval")?;
+    render(&mut launcher, &mut page, vec![action(increase)]);
+    assert_eq!(launcher.preferences.effective_update_interval_hours(), 1);
+    assert!(!launcher.preferences.check_updates);
     render(&mut launcher, &mut page, vec![action(language)]);
     let languages = render(&mut launcher, &mut page, vec![]);
     assert_eq!(accessibility_node(&languages, Role::Tab, "Language")?.1.is_selected(), Some(true));
@@ -1078,6 +1088,72 @@ fn custom_instance_page_scrolls_to_the_bottom_loader_controls() -> Result<()> {
     let bottom = visible_label(&after, "LiteLoader").context("Bottom loader control stayed clipped")?;
     assert!(bottom.y < footer.y);
     assert_eq!(visible_label(&after, "Dialog footer"), Some(footer));
+    Ok(())
+}
+
+#[test]
+fn new_instance_refresh_clears_highlights_and_keeps_fabric_version_on_disk() -> Result<()> {
+    use egui::accesskit::Role;
+
+    let root = tempfile::tempdir()?;
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut launcher = Launcher::new_with_context(&ctx, Store::new(root.path().into())?);
+    launcher.dialog = Some(Dialog::New(Box::new(NewForm {
+        name: "Refresh Probe".into(),
+        name_customized: true,
+        version: "26.4.1".into(),
+        version_highlight_cleared: true,
+        mod_loader: ModLoaderChoice::Fabric,
+        loader_version: "0.20.0".into(),
+        loader_highlight_cleared: true,
+        loaders_loading: true,
+        loader_request_id: 42,
+        ..Default::default()
+    })));
+    launcher.tx.send(Event::Versions(Ok(serde_json::from_value(serde_json::json!([{
+        "id": "26.4.1", "type": "release", "url": "https://example.invalid/version.json",
+        "releaseTime": "2026-12-01T00:00:00Z"
+    }]))?)))?;
+    let loader = |version: &str, recommended| minecraft::LoaderVersionInfo {
+        version: version.into(), release_time: String::new(), kind: "release".into(), recommended,
+    };
+    launcher.tx.send(Event::LoaderVersions(42, Ok(vec![loader("0.20.1", true), loader("0.20.0", false)])))?;
+    launcher.events(&ctx);
+    let Some(Dialog::New(mut form)) = launcher.dialog.take() else {
+        anyhow::bail!("Expected custom instance draft");
+    };
+    let mut render = |events| ctx.run(egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(760.0, 710.0))),
+        events, ..Default::default()
+    }, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| launcher.new_instance(ui, &mut form, 630.0));
+    });
+    let _ = render(vec![]);
+    let out = render(vec![]);
+    let tree = out.platform_output.accesskit_update.as_ref().context("New instance tree")?;
+    for version in ["26.4.1", "0.20.1", "0.20.0"] {
+        assert_eq!(accessibility_node(tree, Role::ListBoxOption, version)?.1.is_selected(), Some(false));
+    }
+    for button in ["Help", "OK"] {
+        let pos = find_label_recursive(&out, button)?;
+        for pressed in [true, false] {
+            let result = render(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+            if button == "Help" && !pressed {
+                assert!(result.platform_output.commands.iter().any(|cmd| matches!(cmd,
+                    egui::OutputCommand::OpenUrl(url) if url.url == "https://prismlauncher.org/wiki/help-pages/Vanilla-platform"
+                )));
+            }
+        }
+    }
+    let instance = launcher.instances.iter().find(|i| i.name == "Refresh Probe").context("Missing saved draft")?;
+    let pack: serde_json::Value = serde_json::from_slice(&fs::read(instance.path.join("mmc-pack.json"))?)?;
+    let components = pack["components"].as_array().context("Missing components")?;
+    for (uid, version) in [("net.minecraft", "26.4.1"), ("net.fabricmc.fabric-loader", "0.20.0")] {
+        assert!(components.iter().any(|c| c["uid"] == uid && c["version"] == version), "{pack}");
+    }
     Ok(())
 }
 
@@ -2089,6 +2165,8 @@ fn new_instance_all_tabs_render_headers_pinned_footer_and_framed_panes() -> Resu
             tab,
             ..Default::default()
         };
+        // A layout test must not start a search against another test's loopback server.
+        form.modrinth.seed_test_state("", vec![], None);
         let output = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -3311,6 +3389,100 @@ fn settings_dialog_matches_upstream_page_container_and_general_layout() -> Resul
     Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn instance_native_library_controls_use_dll_hints_and_persist_paths() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Native Test", "", "1.21.1", "default")?;
+    let ctx = Context::default();
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.preferences.detach_dialogs = false;
+    let notes = NotesDraft::load(&launcher.store, &instance);
+    launcher.dialog = Some(Dialog::Edit(instance.clone(), EditPage::Settings, notes));
+    let size = vec2(1024.0, 840.0);
+    let _ = run_dialog_frame(&ctx, &mut launcher, size, vec![]);
+    let out = click_dialog_text(&ctx, &mut launcher, size, "Tweaks");
+    assert!(find_label_recursive(&out, "Browse").is_err());
+    assert!(find_label_recursive(&out, "Performance").is_err());
+    click_dialog_text(&ctx, &mut launcher, size, "Native Libraries");
+    for (name, dll) in [("GLFW", "glfw.dll"), ("OpenAL", "OpenAL.dll"), ("SDL", "SDL3.dll")] {
+        click_dialog_text(&ctx, &mut launcher, size, &format!("Use system installation of {name}"));
+        click_dialog_text(&ctx, &mut launcher, size, &format!("Path to {dll} library file"));
+        run_dialog_frame(&ctx, &mut launcher, size, vec![egui::Event::Text(format!("audit-{name}"))]);
+    }
+    assert!(launcher.save_edit_page_settings());
+    let cfg = fs::read_to_string(instance.path.join("instance.cfg"))?;
+    for name in ["GLFW", "OpenAL", "SDL"] {
+        assert!(cfg.contains(&format!("UseNative{name}=true")), "{cfg}");
+        assert!(cfg.contains(&format!("Custom{name}Path=audit-{name}")), "{cfg}");
+    }
+    Ok(())
+}
+
+#[test]
+fn services_use_provider_placeholders_and_validate_microsoft_before_legacy_keys() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.preferences.pastebin_base_url = "https://api.mclo.gs".into();
+    launcher.preferences.write(root.path())?;
+    launcher.preferences = Preferences::read(root.path())?;
+    assert!(launcher.preferences.pastebin_base_url.is_empty());
+    launcher.preferences.modrinth_token = "dummy-MR".into();
+    launcher.preferences.flame_key_override = "dummy-CF".into();
+    let render = |launcher: &mut Launcher, events| ctx.run(egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 1400.0))),
+        events, ..Default::default()
+    }, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| launcher.services_settings(ui));
+    });
+    let click = |launcher: &mut Launcher, pos| {
+        for pressed in [true, false] {
+            let _ = render(launcher, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+    };
+    let _ = render(&mut launcher, vec![]);
+    let out = render(&mut launcher, vec![]);
+    for label in ["https://api.mclo.gs", "https://meta.prismlauncher.org/v1/",
+        "https://resources.download.minecraft.net/", "https://files.prismlauncher.org/fmllibs/",
+        crate::build_config::user_agent(), "dummy-MR", "dummy-CF"] {
+        find_label_recursive(&out, label)?;
+    }
+    let headings = ["Microsoft Authentication", "Modrinth", "CurseForge", "Technic"];
+    let mut y = 0.0;
+    for heading in headings {
+        let pos = find_label_recursive(&out, heading)?;
+        assert!(pos.y > y);
+        y = pos.y;
+    }
+    click(&mut launcher, find_label_recursive(&out, "mclo.gs")?);
+    let popup = render(&mut launcher, vec![]);
+    click(&mut launcher, find_label_recursive(&popup, "0x0.st")?);
+    let out = render(&mut launcher, vec![]);
+    let base = find_label_recursive(&out, "https://0x0.st")?;
+    click(&mut launcher, base);
+    let _ = render(&mut launcher, vec![egui::Event::Paste("https://custom.invalid".into())]);
+    assert_eq!(launcher.preferences.pastebin_base_url, "https://custom.invalid");
+    let out = render(&mut launcher, vec![]);
+    click(&mut launcher, find_label_recursive(&out, "×")?);
+    assert!(launcher.preferences.pastebin_base_url.is_empty());
+    click(&mut launcher, find_label_recursive(&out, "Use Default")?);
+    for invalid in ["audit38", "11111111-2222-3333-4444-555555555555"] {
+        let _ = render(&mut launcher, vec![egui::Event::Paste(invalid.into())]);
+        assert!(launcher.preferences.msa_client_id_override.is_empty());
+    }
+    let valid = "11111111-2222-4333-8444-555555555555";
+    let _ = render(&mut launcher, vec![egui::Event::Paste(valid.into())]);
+    assert_eq!(launcher.preferences.msa_client_id_override, valid);
+    Ok(())
+}
+
 #[test]
 fn settings_all_pages_and_tabs_render_with_upstream_controls() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -3402,7 +3574,15 @@ fn settings_all_pages_and_tabs_render_with_upstream_controls() -> Result<()> {
     launcher.minecraft_subtab = MinecraftSubTab::Tweaks;
     let (mc_tweaks_texts, _) = collect_page(&ctx, &mut launcher, SettingPage::Minecraft);
     assert!(mc_tweaks_texts.iter().any(|(t, _)| t == "Native Libraries"));
-    assert!(mc_tweaks_texts.iter().any(|(t, _)| t == "Performance"));
+    assert_eq!(mc_tweaks_texts.iter().any(|(t, _)| t == "Performance"), cfg!(target_os = "linux"));
+    assert!(!mc_tweaks_texts.iter().any(|(t, _)| t == "Browse"));
+    if cfg!(windows) {
+        for dll in ["glfw.dll", "OpenAL.dll", "SDL3.dll"] {
+            let expected = format!("Path to {dll} library file");
+            assert!(mc_tweaks_texts.iter().any(|(text, _)| *text == expected), "{mc_tweaks_texts:?}");
+        }
+        assert!(!mc_tweaks_texts.iter().any(|(text, _)| matches!(text.as_str(), "Use discrete GPU" | "Use Zink")));
+    }
 
     launcher.minecraft_subtab = MinecraftSubTab::CustomCommands;
     let (mc_cmd_texts, _) = collect_page(&ctx, &mut launcher, SettingPage::Minecraft);
@@ -3418,7 +3598,14 @@ fn settings_all_pages_and_tabs_render_with_upstream_controls() -> Result<()> {
     assert!(java_texts.iter().any(|(t, _)| t == "Pinned Java Installations"));
     assert!(java_texts.iter().any(|(t, _)| t == "Java 25:"));
 
-    let (acct_texts, acct_blue) = collect_page(&ctx, &mut launcher, SettingPage::Accounts);
+    let (acct_texts, acct_blue) = {
+        // Keep the default-ID fixture independent of parallel missing-ID tests.
+        let _env = crate::build_config::EnvVarGuard::set_many(&[
+            ("PRISM_MSA_CLIENT_ID", None),
+            ("PRISM_MSA_BUILD_CLIENT_ID", None),
+        ]);
+        collect_page(&ctx, &mut launcher, SettingPage::Accounts)
+    };
     assert!(!acct_blue);
     assert!(acct_texts.iter().any(|(t, _)| t == "Add Microsoft"));
     assert!(acct_texts.iter().any(|(t, _)| t == "Add Offline"));
@@ -3466,7 +3653,7 @@ fn settings_all_pages_and_tabs_render_with_upstream_controls() -> Result<()> {
         .map(|(t, _)| t)
         .collect();
     assert!(svc_scrolled_texts.iter().any(|t| t == "Microsoft Authentication"));
-    assert!(svc_scrolled_texts.iter().any(|t| t == "Test CurseForge Key"));
+    assert!(!svc_scrolled_texts.iter().any(|t| t == "Test CurseForge Key"));
 
     let (tools_texts, _) = collect_page(&ctx, &mut launcher, SettingPage::Tools);
     assert!(tools_texts.iter().any(|(t, _)| t == "World Tools"));
@@ -3484,6 +3671,18 @@ fn settings_all_pages_and_tabs_render_with_upstream_controls() -> Result<()> {
         (proxy_ok_bottom - acct_ok_bottom).abs() <= 2.0,
         "Proxy footer ({proxy_ok_bottom}) must align with Accounts footer ({acct_ok_bottom})"
     );
+    Ok(())
+}
+
+#[test]
+fn instance_name_sort_compares_numeric_runs() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    for name in ["1.12.2", "1.20.1", "1.8.9"] {
+        store.create(name, "", name, "default")?;
+    }
+    let instances = store.list_instances(false)?.instances;
+    assert_eq!(instances.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["1.8.9", "1.12.2", "1.20.1"]);
     Ok(())
 }
 
@@ -4027,7 +4226,7 @@ fn instance_downloads_survive_editor_changes_and_finish_independently() -> Resul
     Ok(())
 }
 
-fn find_label_recursive(output: &egui::FullOutput, label: &str) -> Result<Pos2> {
+pub(super) fn find_label_recursive(output: &egui::FullOutput, label: &str) -> Result<Pos2> {
     find_shape_recursive(output, &mut |shape| match shape {
         egui::Shape::Text(text) if text.galley.job.text == label => {
             Some(text.pos + text.galley.rect.center().to_vec2())
@@ -4130,7 +4329,9 @@ fn instance_folder_picker_prompts_before_changing_either_path() -> Result<()> {
     };
     group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(yes), click(true)]);
     group_dialog_frame(&ctx, &mut launcher, vec![click(false)]);
-    assert_eq!(launcher.preferences.additional_instance_dirs, [candidate.to_string_lossy()]);
+    assert_eq!(launcher.preferences.additional_instance_dirs, ["folder!"]);
+    assert_eq!(launcher.configured_folder(&launcher.preferences.additional_instance_dirs[0], "instances").canonicalize()?,
+        candidate.canonicalize()?);
     Ok(())
 }
 
@@ -5303,12 +5504,12 @@ fn modpack_install_confirm_remote_and_selecting_warning_and_update_successful() 
     for _ in 0..100 {
         launcher.events(&ctx);
         select_out = render(&mut launcher, vec![]);
-        if find_label_recursive(&select_out, "Trust and install").is_ok() {
+        if find_label_recursive(&select_out, "Easy There!").is_ok() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    find_label_recursive(&select_out, "Trust and install")?;
+    find_label_recursive(&select_out, "Easy There!")?;
     let warning_fill = Color32::from_rgb(0xFF, 0xC8, 0x00);
     let icon_rect = find_shape_recursive(&select_out, &mut |shape| match shape {
         egui::Shape::Path(path) if path.fill == warning_fill => Some(path.visual_bounding_rect()),
@@ -5534,68 +5735,129 @@ fn kill_action_prompts_before_cancelling_launch() -> Result<()> {
 }
 
 #[test]
-fn launch_without_accounts_starts_in_offline_mode() -> Result<()> {
+fn account_menu_orders_and_disables_skin_management_without_microsoft() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    for empty in [true, false] {
+        if !empty {
+            let local = auth::add_offline(root.path(), "AuditLocal")?;
+            launcher.load_accounts();
+            launcher.preferences.active_account = local.uuid;
+        }
+        let mut render = |events| ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| launcher.account_menu(ui));
+        });
+        let out = render(vec![]);
+        assert_eq!(find_label_recursive(&out, "No accounts added!").is_ok(), empty);
+        let pos = find_label_recursive(&out, "Manage Skins...")?;
+        assert!(pos.y < find_label_recursive(&out, "Manage Accounts...")?.y);
+        for pressed in [true, false] {
+            let _ = render(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert!(launcher.dialog.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn offline_only_profiles_prompt_from_editor_and_sidebar_then_allow_demo() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Local Demo", "", "1.21.1", "grass")?;
+    for name in ["AuditRed", "AuditBlue", "AuditGreen"] {
+        auth::add_offline(root.path(), name)?;
+    }
+    let ctx = Context::default();
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.select(instance.id.clone());
+    launcher.preferences.detach_dialogs = false;
+    launcher.preferences.warn_low_memory = false;
+    launcher.preferences.custom_commands_enabled = true;
+    launcher.preferences.pre_load_cmd = "missing-test-hook".into();
+    let size = vec2(1024.0, 768.0);
+    for editor in [false, true] {
+        if editor {
+            let notes = NotesDraft::load(&launcher.store, &instance);
+            launcher.dialog = Some(Dialog::Edit(instance.clone(), EditPage::Notes, notes));
+            run_dialog_frame(&ctx, &mut launcher, size, vec![]);
+            click_dialog_text(&ctx, &mut launcher, size, "Launch");
+        } else {
+            launcher.act(&ctx, Action::Launch);
+        }
+        assert!(matches!(&launcher.dialog, Some(Dialog::Message(q)) if q.spec.title == "No Accounts"));
+        run_dialog_frame(&ctx, &mut launcher, size, vec![]);
+        click_dialog_text(&ctx, &mut launcher, size, "No");
+        assert!(matches!(&launcher.dialog, Some(Dialog::Message(q)) if q.spec.title == "Play demo?"));
+        click_dialog_text(&ctx, &mut launcher, size, "Cancel");
+        assert!(!launcher.test_launch_started());
+        assert!(launcher.preferences.active_account.is_empty());
+    }
+    launcher.launch_demo(instance, None);
+    run_dialog_frame(&ctx, &mut launcher, size, vec![]);
+    click_dialog_text(&ctx, &mut launcher, size, "No");
+    click_dialog_text(&ctx, &mut launcher, size, "Allow invalid usernames");
+    click_dialog_text(&ctx, &mut launcher, size, "Player");
+    if let Some(Dialog::Demo(_, draft)) = &mut launcher.dialog {
+        draft.focus = true;
+    }
+    run_dialog_frame(&ctx, &mut launcher, size, vec![]);
+    run_dialog_frame(&ctx, &mut launcher, size, vec![egui::Event::Paste("a b".into())]);
+    assert!(matches!(&launcher.dialog, Some(Dialog::Demo(_, d)) if d.allow_invalid && d.name == "a b"));
+    click_dialog_text(&ctx, &mut launcher, size, "OK");
+    let started = launcher.test_launch_started();
+    launcher.test_cancel_and_wait_launch();
+    assert!(started);
+    assert_eq!(Preferences::read(root.path())?.last_offline_player_name, "a b");
+    Ok(())
+}
+
+#[test]
+fn launch_without_accounts_requires_a_choice_before_any_download() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Store::new(root.path().to_owned())?;
     let instance = store.create("No Account Pack", "", "1.21.1", "default")?;
     let ctx = Context::default();
     let mut launcher = Launcher::new_with_context(&ctx, store);
-    launcher.preferences.warn_low_memory = false;
-    launcher.preferences.show_console_on_launch = false;
-    // Stop after the launch worker logs its mode, before metadata downloads.
-    launcher.preferences.custom_commands_enabled = true;
-    launcher.preferences.pre_load_cmd = "missing-test-hook".into();
-    assert!(launcher.accounts.is_empty());
-
-    launcher.launch(&ctx, instance.clone());
-    assert!(launcher.test_launch_started());
-    assert!(launcher.dialog.is_none());
-    assert!(launcher.active_launch.as_ref().is_some_and(|launch| launch.account_key.is_none()));
-    loop {
-        if let Event::Exited(id, result) = launcher.rx.recv_timeout(Duration::from_secs(5))? {
-            assert_eq!(id, instance.id);
-            assert!(result.is_err());
-            break;
-        }
-    }
-    let launch_log = fs::read_to_string(instance.path.join("prism-rust-launch.log"))?;
-    assert!(launch_log.contains("Launched instance in offline mode"));
-    assert!(!root.path().join("accounts.json").exists());
-    Ok(())
-}
-
-#[test]
-fn launch_offline_without_accounts_accepts_and_remembers_a_player_name() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let store = Store::new(root.path().to_owned())?;
-    let instance = store.create("Offline Pack", "", "1.21.1", "default")?;
-    let ctx = Context::default();
-    let mut launcher = Launcher::new_with_context(&ctx, store);
     launcher.preferences.detach_dialogs = false;
-    launcher.preferences.warn_low_memory = false;
     ctx.all_styles_mut(|s| s.animation_time = 0.0);
-
-    launcher.launch_offline(&ctx, instance);
-    let Some(Dialog::ChooseOfflineName(draft)) = &mut launcher.dialog else {
-        anyhow::bail!("Missing offline player-name dialog");
-    };
-    assert!(draft.account_key.is_none());
-    assert_eq!(draft.name, "Player");
-    draft.name = "LocalPlayer".into();
-
-    group_dialog_frame(&ctx, &mut launcher, vec![]);
-    let out = group_dialog_frame(&ctx, &mut launcher, vec![]);
-    let pos = find_label_recursive(&out, "OK")?;
-    for pressed in [true, false] {
-        group_dialog_frame(&ctx, &mut launcher, vec![
-            egui::Event::PointerMoved(pos),
-            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
-        ]);
+    let size = vec2(860.0, 680.0);
+    for target in [None, Some(LaunchTarget::World("WorldA".into())), Some(LaunchTarget::Server("localhost".into()))] {
+        launcher.launch_with_target(&ctx, instance.clone(), target.clone(), None);
+        assert!(matches!(&launcher.dialog, Some(Dialog::Message(q)) if q.spec.title == "No Accounts"));
+        assert!(!launcher.test_launch_started());
+        run_dialog_frame(&ctx, &mut launcher, size, vec![]);
+        click_dialog_text(&ctx, &mut launcher, size, "No");
+        assert!(matches!(&launcher.dialog, Some(Dialog::Message(q))
+            if matches!(&q.continuation, MessageContinuation::OfferDemoLaunch(_, actual) if actual == &target)));
+        click_dialog_text(&ctx, &mut launcher, size, "Cancel");
+        assert!(launcher.dialog.is_none());
     }
-    let started = launcher.test_launch_started();
-    launcher.test_cancel_and_wait_launch();
-    assert!(started);
-    assert_eq!(Preferences::read(root.path())?.last_offline_player_name, "LocalPlayer");
+    launcher.launch_offline(&ctx, instance.clone());
+    run_dialog_frame(&ctx, &mut launcher, size, vec![]);
+    click_dialog_text(&ctx, &mut launcher, size, "Yes");
+    assert!(matches!(launcher.dialog, Some(Dialog::Settings(SettingPage::Accounts))));
+    launcher.request_close_dialog(&ctx);
+    run_dialog_frame(&ctx, &mut launcher, size, vec![]);
+    click_dialog_text(&ctx, &mut launcher, size, "Play Demo");
+    assert!(matches!(&launcher.dialog, Some(Dialog::Demo(_, draft)) if draft.name == "Player"));
+    launcher.request_close_dialog(&ctx);
+    launcher.launch_demo(instance, None);
+    run_dialog_frame(&ctx, &mut launcher, size, vec![]);
+    click_dialog_text(&ctx, &mut launcher, size, "No");
+    assert!(matches!(&launcher.dialog, Some(Dialog::Demo(_, draft)) if draft.name == "Player"));
+    run_dialog_frame(&ctx, &mut launcher, size, vec![egui::Event::Paste("a b".into())]);
+    assert!(matches!(&launcher.dialog, Some(Dialog::Demo(_, draft)) if draft.name == "Player"));
+    run_dialog_frame(&ctx, &mut launcher, size, vec![egui::Event::Paste("ValidName".into())]);
+    assert!(matches!(&launcher.dialog, Some(Dialog::Demo(_, draft)) if draft.name == "ValidName"));
+    click_dialog_text(&ctx, &mut launcher, size, "Allow invalid usernames");
+    assert!(matches!(&launcher.dialog, Some(Dialog::Demo(_, draft)) if draft.allow_invalid));
+    click_dialog_text(&ctx, &mut launcher, size, "Cancel");
+    assert!(!launcher.test_launch_started());
     assert!(!root.path().join("accounts.json").exists());
     Ok(())
 }
@@ -5620,6 +5882,7 @@ fn rename_instance_folder_ask_what_to_do_updates_preference_when_remember_checke
     assert_eq!(launcher.preferences.instance_renaming, "Ask what to do");
 
     assert!(launcher.apply_text(Action::Rename, &instance, "New Name"));
+    assert!(matches!(&launcher.dialog, Some(Dialog::Message(q)) if q.spec.default_button == Some("yes")));
     group_dialog_frame(&ctx, &mut launcher, vec![]);
     let out = group_dialog_frame(&ctx, &mut launcher, vec![]);
     find_label_recursive(&out, &message_viewport_title("Rename instance folder"))?;
@@ -5639,10 +5902,9 @@ fn rename_instance_folder_ask_what_to_do_updates_preference_when_remember_checke
         &mut launcher,
         vec![egui::Event::PointerMoved(remember_pos), click(remember_pos, true)],
     );
-    let after_check = group_dialog_frame(&ctx, &mut launcher, vec![click(remember_pos, false)]);
-    let yes_pos = find_label_recursive(&after_check, "Yes")?;
-    group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(yes_pos), click(yes_pos, true)]);
-    group_dialog_frame(&ctx, &mut launcher, vec![click(yes_pos, false)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![click(remember_pos, false)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
 
     assert!(launcher.dialog.is_none());
     assert!(launcher.store.instances_dir().join("New Name").is_dir());
@@ -6562,9 +6824,10 @@ fn rename_instance_folder_guards_conflict_and_running_and_remember_no() -> Resul
         modifiers: egui::Modifiers::NONE,
     };
     group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(remember_pos), click(remember_pos, true)]);
-    group_dialog_frame(&ctx, &mut launcher, vec![click(remember_pos, false)]);
-    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
-    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
+    let out = group_dialog_frame(&ctx, &mut launcher, vec![click(remember_pos, false)]);
+    let no = find_label_recursive(&out, "No")?;
+    group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(no), click(no, true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![click(no, false)]);
 
     assert_eq!(launcher.preferences.instance_renaming, "Never rename the folder");
     assert!(launcher.store.instances_dir().join(&first.id).is_dir());
@@ -6671,9 +6934,10 @@ fn launch_without_a_default_prompts_for_an_account_and_persists_the_choice() -> 
     launcher.preferences.detach_dialogs = false;
     launcher.preferences.warn_low_memory = false;
 
+    launcher.test_seed_minecraft_owner();
     launcher.launch(&ctx, instance.clone());
     assert!(matches!(&launcher.dialog, Some(Dialog::ChooseLaunchAccount(draft))
-        if draft.instance.id == instance.id && draft.selected.is_none()));
+        if draft.instance.id == instance.id && draft.selected.as_deref() == Some(account.uuid.as_str())));
     launcher.request_close_dialog(&ctx);
     assert!(matches!(&launcher.dialog, Some(Dialog::Message(message))
         if matches!(message.continuation, MessageContinuation::OfferDemoLaunch(..))));
@@ -6683,10 +6947,11 @@ fn launch_without_a_default_prompts_for_an_account_and_persists_the_choice() -> 
     let Some(Dialog::ChooseLaunchAccount(draft)) = &mut launcher.dialog else {
         anyhow::bail!("Missing launch account selector");
     };
-    draft.selected = Some(account.uuid.clone());
+    assert_eq!(draft.selected.as_deref(), Some(account.uuid.as_str()));
     draft.make_default = true;
     let _ = group_dialog_frame(&ctx, &mut launcher, vec![]);
     let output = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    find_label_recursive(&output, "Use as default?")?;
     let pos = find_label_recursive(&output, "OK")?;
     for pressed in [true, false] {
         let _ = group_dialog_frame(&ctx, &mut launcher, vec![
@@ -8009,7 +8274,7 @@ fn browser_project_lists_paint_sharp_alternating_row_colors() -> Result<()> {
     Ok(())
 }
 
-fn collect_all_texts(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+pub(super) fn collect_all_texts(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
     fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
         match shape {
             egui::Shape::Text(text) => {
@@ -8096,13 +8361,17 @@ fn click_dialog_text(
 }
 
 #[test]
-fn settings_accounts_shows_add_microsoft_and_unlocked_offline_and_live_msa_status() -> Result<()> {
+fn settings_accounts_shows_add_microsoft_and_offline_and_live_msa_status() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Store::new(root.path().to_owned())?;
     let ctx = Context::default();
     let mut launcher = Launcher::new_with_context(&ctx, store);
 
-    // With 0 accounts, both Add Microsoft and Add Offline are rendered cleanly.
+    // Other tests temporarily disable the build's client ID.
+    let _env = crate::build_config::EnvVarGuard::set_many(&[
+        ("PRISM_MSA_CLIENT_ID", None),
+        ("PRISM_MSA_BUILD_CLIENT_ID", None),
+    ]);
     launcher.dialog = Some(Dialog::Settings(SettingPage::Accounts));
     let out = run_dialog_frame(&ctx, &mut launcher, vec2(720.0, 680.0), vec![]);
     let texts: Vec<String> = collect_all_texts(&out).into_iter().map(|(t, _)| t).collect();
@@ -8203,7 +8472,7 @@ fn settings_accounts_shows_add_microsoft_and_unlocked_offline_and_live_msa_statu
 }
 
 #[test]
-fn settings_accounts_create_offline_profile_without_microsoft() -> Result<()> {
+fn settings_accounts_require_a_minecraft_owner_before_adding_offline() -> Result<()> {
     let _env = crate::build_config::EnvVarGuard::set_many(&[
         ("PRISM_MSA_CLIENT_ID", None),
         ("PRISM_MSA_BUILD_CLIENT_ID", Some("")),
@@ -8222,6 +8491,14 @@ fn settings_accounts_create_offline_profile_without_microsoft() -> Result<()> {
     assert!(launcher.accounts.is_empty());
 
     let size = vec2(720.0, 680.0);
+    click_dialog_text(&ctx, &mut launcher, size, "Manage Skins");
+    assert!(matches!(launcher.dialog, Some(Dialog::Settings(SettingPage::Accounts))));
+    click_dialog_text(&ctx, &mut launcher, size, "Add Offline");
+    assert!(!launcher.show_offline_account_input);
+    assert!(matches!(&launcher.pending_settings_modal, Some(SettingsMessageModal::Notice { body, .. })
+        if body.contains("owns Minecraft")));
+    launcher.pending_settings_modal = None;
+    launcher.test_seed_minecraft_owner();
     let out = click_dialog_text(&ctx, &mut launcher, size, "Add Offline");
     assert!(setup_label(&out, "Username:").is_some());
     launcher.offline_name_input = "LocalPlayer".into();
@@ -8346,6 +8623,7 @@ fn modified_launch_shortcuts_take_precedence_and_gate_demo_by_version() -> Resul
     let legacy = store.create("Legacy fixture", "", "1.2.5", "default")?;
     let ctx = Context::default();
     let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.test_seed_minecraft_owner();
     let press_demo = |launcher: &mut Launcher| {
         let modifiers = egui::Modifiers::COMMAND | egui::Modifiers::ALT;
         let input = egui::RawInput {
@@ -8508,6 +8786,9 @@ fn launch_msa_preflight_handles_reauth_offline_fallback_and_demo_gating() -> Res
         },
     );
     launcher.launch_with_target(&ctx, instance.clone(), target, None);
+    let Some(Dialog::Message(q)) = launcher.dialog.take() else { anyhow::bail!("Expected No Accounts") };
+    let MessageContinuation::NoAccounts(request) = q.continuation else { anyhow::bail!("Expected account prompt") };
+    launcher.continue_account_launch(&ctx, *request);
     assert!(
         matches!(
             &launcher.dialog,
@@ -10382,6 +10663,7 @@ fn launch_refresh_waits_for_the_active_account_and_ignores_superseded_results() 
         id: id.into(),
         uuid: uuid.into(),
         username: "RefreshFixture".into(),
+        entitlement: auth::MinecraftEntitlement { owns_minecraft: true, ..Default::default() },
         account_type: auth::AccountType::Msa,
         msa_client_id: "11111111-2222-4333-8444-555555555555".into(),
         msa_token: Some(auth::StoredToken { refresh_token: "fixture".into(), ..Default::default() }),
@@ -10648,7 +10930,7 @@ fn launch_refresh_and_prepared_launch_wire_active_progress_and_clear_on_start() 
 }
 
 #[test]
-fn version_download_all_without_accounts_opens_abortable_progress_and_clears_on_finish() -> Result<()> {
+fn version_download_all_requires_ownership_then_opens_abortable_progress_and_clears_on_finish() -> Result<()> {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
 
@@ -10732,6 +11014,21 @@ fn version_download_all_without_accounts_opens_abortable_progress_and_clears_on_
     };
 
     let _ = run_shell(&mut launcher, vec![]);
+    let out = run_shell(&mut launcher, vec![]);
+    let download_all_pos = find_label_recursive(&out, "Download all")?;
+    let _ = run_shell(&mut launcher, vec![egui::Event::PointerMoved(download_all_pos), click(download_all_pos, true)]);
+    let _ = run_shell(&mut launcher, vec![click(download_all_pos, false)]);
+    assert!(launcher.active_progress.is_none());
+    assert!(!launcher.instance_downloads.contains(&instance.id));
+    assert_eq!(launcher.error_title.as_deref(), Some("Error"));
+    let _ = run_shell(&mut launcher, vec![]);
+    let error = run_shell(&mut launcher, vec![]);
+    let ok = find_label_recursive(&error, "OK")?;
+    assert!(collect_all_texts(&error).iter().any(|(text, _)| text.contains("Please add a Microsoft account")));
+    let _ = run_shell(&mut launcher, vec![egui::Event::PointerMoved(ok), click(ok, true)]);
+    let _ = run_shell(&mut launcher, vec![click(ok, false)]);
+    assert!(matches!(launcher.dialog, Some(Dialog::Edit(_, EditPage::Version, _))));
+    launcher.test_seed_minecraft_owner();
     let out = run_shell(&mut launcher, vec![]);
     let download_all_pos = find_label_recursive(&out, "Download all")?;
     let _ = run_shell(
@@ -11132,12 +11429,12 @@ fn modpack_install_interactive_stages_honor_detach_dialogs_and_error_host() -> R
                 let _ = launcher.show_modpack_install_layered(ctx, true, false);
             },
         );
-        if find_label_recursive(&select_out, "Trust and install").is_ok() {
+        if find_label_recursive(&select_out, "Easy There!").is_ok() {
             break;
         }
         thread::sleep(Duration::from_millis(10));
     }
-    find_label_recursive(&select_out, "Trust and install")?;
+    find_label_recursive(&select_out, "Easy There!")?;
 
     let mut sel_denied = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(900.0, 680.0))),

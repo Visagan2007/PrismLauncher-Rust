@@ -2,7 +2,6 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    cmp::Reverse,
     collections::{HashMap, HashSet},
     env,
     ffi::OsString,
@@ -807,21 +806,7 @@ impl Store {
         let _lock = self.lock()?;
         let directory = self.checked_instance(instance)?;
         let mut ini = read_config(&directory)?;
-        ini.set(
-            "OverrideCommands",
-            if commands.is_some() { "true" } else { "false" },
-        );
-        if let Some(commands) = commands {
-            for (key, value) in [
-                ("PreLoadCommand", &commands.pre_load),
-                ("PreLaunchCommand", &commands.pre_launch),
-                ("WrapperCommand", &commands.wrapper),
-                ("PostExitCommand", &commands.post_exit),
-            ] {
-                ensure!(!value.contains('\0'), "Invalid NUL in {key}");
-                ini.set(key, value);
-            }
-        }
+        config_overrides::write_commands(&mut ini, commands)?;
         write_atomic(
             &directory.join(CONFIG),
             (ini.lines.join("\n") + "\n").as_bytes(),
@@ -1241,13 +1226,11 @@ impl Store {
                 instances.push(instance);
             }
         }
-        instances.sort_by_cached_key(|instance| {
-            (
-                Reverse(launch_times.get(&instance.id).copied()),
-                instance.group.to_lowercase(),
-                instance.name.to_lowercase(),
-                instance.id.clone(),
-            )
+        instances.sort_by(|a, b| {
+            launch_times.get(&b.id).cmp(&launch_times.get(&a.id))
+                .then_with(|| a.group.to_lowercase().cmp(&b.group.to_lowercase()))
+                .then_with(|| crate::platform::natural_compare(&a.name.to_lowercase(), &b.name.to_lowercase()))
+                .then_with(|| a.id.cmp(&b.id))
         });
         let group_icons = groups
             .groups

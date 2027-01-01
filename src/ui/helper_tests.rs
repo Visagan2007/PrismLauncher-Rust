@@ -543,8 +543,11 @@ fn launch_reloads_the_profile_and_rejects_a_disabled_minecraft_component() -> Re
     let temp = tempfile::tempdir()?;
     let store = Store::new(temp.path().to_owned())?;
     let instance = store.create("Broken Launch", "", "1.21.1", "grass")?;
+    let account = auth::add_offline(temp.path(), "LocalPlayer")?;
     let ctx = Context::default();
     let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.test_seed_minecraft_owner();
+    launcher.preferences.active_account = account.uuid;
     let pack = instance.path.join("mmc-pack.json");
     fs::write(&pack, r#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"1.20.1"}]}"#)?;
     assert_eq!(launcher.store.refresh_for_launch(&instance)?.version, "1.20.1");

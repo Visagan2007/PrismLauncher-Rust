@@ -941,72 +941,12 @@ impl Launcher {
                             "Native Libraries",
                             &mut state.draft.override_native_workarounds,
                             |ui| {
-                                let mut imm = false;
-                                let mut deb = false;
-                                let label_w = 134.0_f32;
-                                let btn_w = 74.0_f32;
-                                let field_w = (ui.available_width() - label_w - btn_w - 14.0).max(80.0);
-
-                                let mut native_row = |row_ui: &mut Ui,
-                                                      check_label: &str,
-                                                      enabled: &mut bool,
-                                                      path_label: &str,
-                                                      path: &mut String,
-                                                      hint: &str| {
-                                    if prism_checkbox(row_ui, enabled, check_label).changed() {
-                                        imm = true;
-                                    }
-                                    row_ui.add_enabled_ui(*enabled, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.add_sized([label_w, 22.0], egui::Label::new(path_label));
-                                            if ui
-                                                .add_sized(
-                                                    [field_w, 22.0],
-                                                    egui::TextEdit::singleline(path).hint_text(hint),
-                                                )
-                                                .changed()
-                                            {
-                                                deb = true;
-                                            }
-                                            if ui
-                                                .add_sized([btn_w, 22.0], egui::Button::new(tr("Browse")))
-                                                .clicked()
-                                                && let Some(picked) = rfd::FileDialog::new().pick_file()
-                                            {
-                                                *path = picked.to_string_lossy().into_owned();
-                                                imm = true;
-                                            }
-                                        });
-                                    });
-                                };
-
-                                native_row(
+                                crate::ui::widgets::native_library_fields(
                                     ui,
-                                    "Use system installation of GLFW",
-                                    &mut state.draft.use_native_glfw,
-                                    "GLFW library path:",
-                                    &mut state.draft.custom_glfw_path,
-                                    "Path to GLFW library file",
-                                );
-                                ui.add_space(4.0);
-                                native_row(
-                                    ui,
-                                    "Use system installation of OpenAL",
-                                    &mut state.draft.use_native_openal,
-                                    "OpenAL library path:",
-                                    &mut state.draft.custom_openal_path,
-                                    "Path to OpenAL library file",
-                                );
-                                ui.add_space(4.0);
-                                native_row(
-                                    ui,
-                                    "Use system installation of SDL",
-                                    &mut state.draft.use_native_sdl,
-                                    "SDL library path:",
-                                    &mut state.draft.custom_sdl_path,
-                                    "Path to SDL library file",
-                                );
-                                (imm, deb)
+                                    (&mut state.draft.use_native_glfw, &mut state.draft.custom_glfw_path),
+                                    (&mut state.draft.use_native_openal, &mut state.draft.custom_openal_path),
+                                    (&mut state.draft.use_native_sdl, &mut state.draft.custom_sdl_path),
+                                )
                             },
                         );
                         immediate_save |= nat_toggled || nat_imm;

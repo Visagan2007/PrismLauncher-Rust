@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, Context, RichText, Ui, vec2};
+use eframe::egui::{self, Color32, Context, Ui, vec2};
 use serde_json::{Value, json};
 
 use crate::auth::Account;
@@ -142,22 +142,14 @@ impl ProfileSetupState {
             };
         }
 
-        ui.label(RichText::new(tr("Minecraft Profile Setup")).strong());
-        ui.add_space(4.0);
-        ui.label(tr("You don't have a Minecraft profile set up yet. Pick your in-game player name:"));
+        ui.label(tr("You just need to take one more step to be able to play Minecraft on this account.\n\nChoose your name carefully:"));
         ui.add_space(6.0);
 
-        let input_resp = ui.add_enabled(
-            !self.submitting,
-            egui::TextEdit::singleline(&mut self.name_input)
-                .hint_text(tr("3-16 characters (A-Z, 0-9, _)"))
-                .desired_width(ui.available_width()),
-        );
-        if self.focus_input && !ui.is_sizing_pass() {
-            input_resp.request_focus();
-            self.focus_input = false;
-        }
-        if input_resp.changed() {
+        let previous = self.name_input.clone();
+        let input_resp = ui.add_enabled_ui(!self.submitting, |ui| {
+            super::dialogs::player_name_edit(ui, &mut self.name_input, false, &mut self.focus_input)
+        }).inner;
+        if previous != self.name_input {
             self.submit_error = None;
             let trimmed = self.name_input.trim();
             self.availability_req_id = self.availability_req_id.wrapping_add(1);
@@ -201,18 +193,11 @@ impl ProfileSetupState {
 
         ui.add_space(4.0);
         match &self.availability {
-            NameAvailability::Empty => {
-                ui.label(
-                    RichText::new(
-                        tr("Allowed characters: English letters, numbers, and underscores (3-16 chars)."),
-                    )
-                    .color(ui.visuals().weak_text_color()),
-                );
-            }
+            NameAvailability::Empty => {}
             NameAvailability::InvalidFormat => {
                 ui.colored_label(
                     ui.visuals().error_fg_color,
-                    "Name must be 3-16 characters of English letters, numbers, or underscores.",
+                    tr("Name is too short - must be between 3 and 16 characters long."),
                 );
             }
             NameAvailability::PendingDebounce | NameAvailability::Checking => {
@@ -227,13 +212,13 @@ impl ProfileSetupState {
             NameAvailability::Duplicate => {
                 ui.colored_label(
                     ui.visuals().error_fg_color,
-                    "This player name is already taken.",
+                    super::localization::tr_args("Minecraft profile with name %1 already exists.", &[&self.name_input]),
                 );
             }
             NameAvailability::NotAllowed => {
                 ui.colored_label(
                     ui.visuals().error_fg_color,
-                    "This player name is not allowed.",
+                    super::localization::tr_args("The name %1 is not allowed.", &[&self.name_input]),
                 );
             }
             NameAvailability::Error(err) => {
@@ -718,9 +703,15 @@ mod tests {
         }
         assert_eq!(state.availability, NameAvailability::Duplicate);
 
-        // Switch to GoodName after debounce -> Available -> OK enabled -> POST creates profile.
-        state.name_input = "GoodName".into();
-        state.availability = NameAvailability::PendingDebounce;
+        for rejected in ["a b", " GoodName ", "with!", "LongerThan16Chars"] {
+            let _ = run(&mut state, vec![egui::Event::Paste(rejected.into())]);
+            assert_eq!(state.name_input, "TakenName");
+            assert_eq!(state.availability, NameAvailability::Duplicate);
+            assert!(state.dirty_at.is_none());
+        }
+        let _ = run(&mut state, vec![egui::Event::Paste("GoodName".into())]);
+        assert_eq!(state.name_input, "GoodName");
+        assert_eq!(state.availability, NameAvailability::PendingDebounce);
         state.force_check_due_for_test();
         let (_, _) = run(&mut state, vec![]);
         let deadline = Instant::now() + Duration::from_secs(3);

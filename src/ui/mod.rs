@@ -520,10 +520,10 @@ pub struct Launcher {
     pub(in crate::ui) msa_login: Option<msa_login_dialog::MsaLoginDialog>,
     pub(in crate::ui) launch_refresh_wait: Option<PendingRefreshLaunch>,
     pub(in crate::ui) pending_reauth_launch: Option<(Instance, Option<LaunchTarget>, String)>,
+    pending_account_launch: Option<Box<dialogs::AccountLaunchRequest>>,
     java_test_status: Option<String>,
     java_test_ok: bool,
     java_test_request: Option<u64>,
-    curseforge_key_check: Request<()>,
     pub(in crate::ui) pending_settings_modal: Option<SettingsMessageModal>,
     java_discovery: JavaDiscovery,
     managed_java_install: ManagedJavaInstall,
@@ -703,10 +703,10 @@ impl Launcher {
             msa_login: None,
             launch_refresh_wait: None,
             pending_reauth_launch: None,
+            pending_account_launch: None,
             java_test_status: None,
             java_test_ok: true,
             java_test_request: None,
-            curseforge_key_check: Request::Idle,
             pending_settings_modal: None,
             java_discovery: JavaDiscovery::default(),
             managed_java_install: ManagedJavaInstall::default(),
@@ -1622,7 +1622,13 @@ impl Launcher {
         self.editor_page_state = EditInstanceState::default();
     }
 
-    pub(super) fn resume_after_settings(&mut self) {
+    pub(super) fn resume_after_settings(&mut self, ctx: &Context) {
+        if let Some(request) = self.pending_account_launch.take() {
+            self.continue_account_launch(ctx, *request);
+            if self.dialog.is_some() {
+                return;
+            }
+        }
         self.resume_new_instance();
         self.resume_edit_instance();
     }
@@ -1654,7 +1660,6 @@ impl Launcher {
         self.java_test_status = None;
         self.java_test_ok = true;
         self.java_test_request = None;
-        self.curseforge_key_check = Request::Idle;
         self.pending_settings_modal = None;
         self.java_discovery = JavaDiscovery::default();
         self.managed_java_install.close();
@@ -1698,8 +1703,13 @@ impl Launcher {
     }
 
     fn load_loaders(&mut self, ctx: &Context, form: &mut NewForm) {
-        form.available_loaders.clear();
         form.loader_version.clear();
+        form.loader_highlight_cleared = false;
+        self.request_loader_versions(ctx, form);
+    }
+
+    fn request_loader_versions(&mut self, ctx: &Context, form: &mut NewForm) {
+        form.available_loaders.clear();
         form.loader_error = None;
         let Some(uid) = form.mod_loader.uid() else {
             form.loaders_loading = false;
@@ -1745,6 +1755,39 @@ impl Launcher {
     }
 
     fn launch_demo(&mut self, instance: Instance, target: Option<LaunchTarget>) {
+        if !self.accounts.iter().any(Account::owns_minecraft) && minecraft::supports_demo(&instance.version) {
+            self.prompt_for_accounts(instance, target, LaunchSessionMode::Demo(String::new()));
+            return;
+        }
+        self.choose_demo_name(instance, target);
+    }
+
+    fn prompt_for_accounts(&mut self, instance: Instance, target: Option<LaunchTarget>, mode: LaunchSessionMode) {
+        let spec = MessageBoxSpec::information(
+            "no-accounts", "No Accounts",
+            "In order to play Minecraft, you must have at least one Microsoft account which owns Minecraft logged in. Would you like to open the account manager to add an account now?",
+        )
+        .with_buttons([MessageButton::yes(), MessageButton::no()])
+        .with_default("yes");
+        self.open_message_box(spec, MessageContinuation::NoAccounts(Box::new(
+            dialogs::AccountLaunchRequest { instance, target, mode },
+        )));
+    }
+
+    fn continue_account_launch(&mut self, ctx: &Context, request: dialogs::AccountLaunchRequest) {
+        let dialogs::AccountLaunchRequest { instance, target, mode } = request;
+        if matches!(mode, LaunchSessionMode::Demo(_)) {
+            self.choose_demo_name(instance, target);
+        } else if self.accounts.iter().any(Account::owns_minecraft) {
+            self.launch_with_mode(ctx, instance, target, None, mode);
+        } else if self.accounts.iter().any(|a| a.matches_key(&self.preferences.active_account)) {
+            self.offer_no_entitlement_demo(instance, target);
+        } else {
+            self.offer_launch_demo(instance, target);
+        }
+    }
+
+    fn choose_demo_name(&mut self, instance: Instance, target: Option<LaunchTarget>) {
         if !self.launch_preparation_active() && !self.is_instance_running(&instance)
             && minecraft::supports_demo(&instance.version) {
             self.dialog = Some(Dialog::Demo(instance, DemoNameDraft {
@@ -1757,13 +1800,16 @@ impl Launcher {
 
     fn offer_launch_demo(&mut self, instance: Instance, target: Option<LaunchTarget>) {
         if minecraft::supports_demo(&instance.version) {
-            let spec = MessageBoxSpec::information(
+            let spec = MessageBoxSpec::warning(
                 "launch-without-account",
                 "Play demo?",
                 "No account was selected for launch. Do you want to play the demo?",
             )
-            .with_buttons([MessageButton::yes(), MessageButton::no()])
-            .with_default("no");
+            .with_buttons([
+                MessageButton { label: "Play Demo".into(), ..MessageButton::yes() },
+                MessageButton::cancel(),
+            ])
+            .with_default("cancel");
             self.open_message_box(spec, MessageContinuation::OfferDemoLaunch(instance, target));
         } else {
             self.resume_edit_instance();
@@ -1938,10 +1984,17 @@ impl Launcher {
                 self.accounts.iter().any(|account| account.matches_key(key))
             })
         });
+        if profile.is_none()
+            && matches!(mode, LaunchSessionMode::Normal | LaunchSessionMode::Offline(None))
+            && !self.accounts.iter().any(Account::owns_minecraft)
+        {
+            self.prompt_for_accounts(instance, target, mode);
+            return;
+        }
         let resolved = match self.resolve_launch_account(effective_profile, mode.clone()) {
             Ok(Some(resolved)) => resolved,
             Ok(None) => {
-                if self.accounts.iter().any(|account| self.can_choose_launch_account(account)) {
+                if let Some(first) = self.accounts.iter().find(|account| self.can_choose_launch_account(account)) {
                     if self.shell_busy() {
                         self.show_error_box(
                             "No Default Account",
@@ -1950,19 +2003,13 @@ impl Launcher {
                         );
                     } else {
                         self.dialog = Some(Dialog::ChooseLaunchAccount(Box::new(dialogs::LaunchAccountDraft {
-                            instance, target, mode, selected: None, make_default: false,
+                            instance, target, mode, selected: Some(first.account_key().to_owned()), make_default: false,
                         })));
                     }
                     return;
                 }
-                if matches!(mode, LaunchSessionMode::Offline(None)) {
-                    self.open_choose_offline_name(instance, target, None, OfflineLaunchReason::Explicit);
-                    return;
-                }
-                ResolvedLaunchAccount::Temporary {
-                    session: Box::new(auth::offline_session(self.offline_player_name(None))),
-                    demo: false,
-                }
+                self.offer_launch_demo(instance, target);
+                return;
             }
             Err(error) => {
                 self.show_error(error);
@@ -2386,12 +2433,14 @@ impl Launcher {
                         form.loaders_loading = false;
                         match result {
                             Ok(versions) => {
-                                form.loader_version = versions
-                                    .iter()
-                                    .find(|v| v.recommended)
-                                    .or_else(|| versions.first())
-                                    .map(|v| v.version.clone())
-                                    .unwrap_or_default();
+                                if !form.loader_highlight_cleared || form.loader_version.is_empty() {
+                                    form.loader_version = versions
+                                        .iter()
+                                        .find(|v| v.recommended)
+                                        .or_else(|| versions.first())
+                                        .map(|v| v.version.clone())
+                                        .unwrap_or_default();
+                                }
                                 form.available_loaders = versions;
                             }
                             Err(error) => form.loader_error = Some(format!("{error:#}")),
@@ -2469,9 +2518,6 @@ impl Launcher {
                     }
                 }
                 Event::AtlReview(event) => self.receive_atlauncher_review(event),
-                Event::CurseForgeKeyChecked(id, result) => {
-                    self.curseforge_key_check.receive(id, result);
-                }
                 Event::FlameResolved(result) => self.finish_curseforge_resolution(ctx, result),
                 Event::FlameManualMatches(id, found) => self.receive_curseforge_matches(id, found),
                 Event::FtbApp(event) => {
@@ -2502,17 +2548,20 @@ impl Launcher {
                     }
                 }
                 Event::VersionDepsResolved {
-                    instance_path,
+                    id,
                     explicit_reload,
                     result,
                 } => {
-                    self.editor_page_state
+                    let current = self.editor_page_state
                         .version_page
-                        .finish_deps_sync(&instance_path, result.as_ref().err().map(|error| format!("{error:#}")));
+                        .finish_deps_sync(id, result.as_ref().err().map(|error| format!("{error:#}")));
+                    if !current {
+                        ctx.request_repaint();
+                        continue;
+                    }
                     match result {
                         Ok(changed) => {
                             if changed || explicit_reload {
-                                self.editor_page_state.version_page.invalidate();
                                 self.reload();
                             }
                             if explicit_reload {
@@ -2520,7 +2569,6 @@ impl Launcher {
                             }
                         }
                         Err(err) => {
-                            self.editor_page_state.version_page.invalidate();
                             if explicit_reload {
                                 self.show_error(err);
                             }
@@ -4080,6 +4128,11 @@ impl Launcher {
 
         let accounts: Vec<Account> = self.accounts.clone();
 
+        if accounts.is_empty() {
+            ui.add_enabled_ui(false, |ui| {
+                self.account_menu_item(ui, None, false, "No accounts added!", "");
+            });
+        }
         for (idx, account) in accounts.iter().enumerate() {
             let is_active = account.matches_key(&active);
             let state = self.account_runtime_state(account);
@@ -4087,7 +4140,7 @@ impl Launcher {
             if self.account_in_use(account) {
                 label.push_str(" (in use)");
             }
-            let shortcut = format!("Ctrl+{}", idx + 1);
+            let shortcut = if idx < 9 { format!("Ctrl+{}", idx + 1) } else { String::new() };
             let face_tex = self.artwork.account_face(&ctx, &skins_dir, account);
             let resp = self.account_menu_item_with_icon(
                 ui,
@@ -4103,6 +4156,7 @@ impl Launcher {
             }
         }
 
+        menu_separator(ui);
         let is_no_default = active.is_empty();
         let resp = self.account_menu_item(
             ui,
@@ -4122,27 +4176,12 @@ impl Launcher {
 
         menu_separator(ui);
 
-        let resp = self.account_menu_item(
-            ui,
-            Some("accounts"),
-            false,
-            "Manage Accounts...",
-            "",
-        );
-        if resp.clicked() {
-            self.act(ui.ctx(), Action::Accounts);
-            ui.close_menu();
-        }
         let active_acct = self
             .accounts
             .iter()
             .find(|acc| acc.matches_key(&self.preferences.active_account))
             .cloned();
-        let skins_enabled = !active_acct.as_ref().is_some_and(|acc| {
-            self.account_in_use(acc)
-                || (acc.account_type == auth::AccountType::Msa
-                    && self.account_runtime_state(acc) == auth::AccountState::Working)
-        });
+        let skins_enabled = active_acct.as_ref().is_some_and(|acc| self.can_manage_skins(acc));
         let skins_resp = ui
             .add_enabled_ui(skins_enabled, |ui| {
                 self.account_menu_item(ui, Some("steve"), false, "Manage Skins...", "")
@@ -4153,6 +4192,16 @@ impl Launcher {
             self.open_skin_manager(ui.ctx(), key, false);
             ui.close_menu();
         }
+        if self.account_menu_item(ui, Some("accounts"), false, "Manage Accounts...", "").clicked() {
+            self.act(ui.ctx(), Action::Accounts);
+            ui.close_menu();
+        }
+    }
+
+    fn can_manage_skins(&self, account: &Account) -> bool {
+        account.account_type == auth::AccountType::Msa
+            && !self.account_in_use(account)
+            && self.account_runtime_state(account) != auth::AccountState::Working
     }
 
     fn open_launcher_logs(&mut self) {

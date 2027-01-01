@@ -394,7 +394,8 @@ impl Launcher {
         }
         self.editor_page_state.was_running = running;
         let traits = InstancePageTraits::inspect_cached(instance, &mut self.editor_tab_caches);
-        if !cfg!(test) && traits.unresolved_pack_traits
+        if (self.editor_page_state.version_page.waiting_for_graph
+            || (!cfg!(test) && traits.unresolved_pack_traits))
             && self.editor_page_state.version_page.deps_sync_attempted.as_deref() != Some(&instance.path)
             && !ui.is_sizing_pass()
         {
@@ -941,13 +942,7 @@ impl Launcher {
 
 fn paste_display_host<'a>(service: &'a str, base_url: &'a str) -> std::borrow::Cow<'a, str> {
     let trimmed = base_url.trim().trim_end_matches('/');
-    let default_base = match service {
-        "0x0.st" | "nullpointer" => "https://0x0.st",
-        "hastebin" => "https://hst.sh",
-        "paste.gg" => "https://paste.gg",
-        "mclo.gs" => "https://api.mclo.gs",
-        _ => "",
-    };
+    let default_base = crate::services::mclogs::paste_endpoint(service).map_or("", |(base, _)| base);
     if !trimmed.is_empty()
         && trimmed != default_base
         && let Ok(url) = reqwest::Url::parse(trimmed)

@@ -59,18 +59,23 @@ pub fn anonymize_log(log: &str) -> String {
     res.into_owned()
 }
 
+pub(crate) fn paste_endpoint(service: &str) -> Option<(&'static str, &'static str)> {
+    Some(match service {
+        "0x0.st" | "nullpointer" => ("https://0x0.st", ""),
+        "hastebin" => ("https://hst.sh", "/documents"),
+        "paste.gg" => ("https://paste.gg", "/api/v1/pastes"),
+        "mclo.gs" => ("https://api.mclo.gs", "/1/log"),
+        _ => return None,
+    })
+}
+
 pub(crate) fn upload_paste(service: &str, base_url: &str, log_text: &str) -> Result<String> {
     if log_text.trim().is_empty() {
         bail!("Cannot upload an empty log.");
     }
 
-    let (default_base, path) = match service {
-        "0x0.st" | "nullpointer" => ("https://0x0.st", ""),
-        "hastebin" => ("https://hst.sh", "/documents"),
-        "paste.gg" => ("https://paste.gg", "/api/v1/pastes"),
-        "mclo.gs" => ("https://api.mclo.gs", "/1/log"),
-        _ => bail!("Unknown paste service: {service}"),
-    };
+    let (default_base, path) = paste_endpoint(service)
+        .with_context(|| format!("Unknown paste service: {service}"))?;
     let configured_base = base_url.trim().trim_end_matches('/');
     let base = if configured_base.is_empty() { default_base } else { configured_base };
     let endpoint = match service {

@@ -269,25 +269,17 @@ fn import_launcher(native: &mut Map<String, Value>, legacy: &BTreeMap<&str, Stri
     }
 
     let paste_service = match legacy.get("PastebinType").map(String::as_str) {
-        Some("0") => Some(("0x0.st", "https://0x0.st")),
-        Some("1") => Some(("hastebin", "https://hst.sh")),
-        Some("2") => Some(("paste.gg", "https://paste.gg")),
-        Some("3") => Some(("mclo.gs", "https://api.mclo.gs")),
+        Some("0") => Some("0x0.st"),
+        Some("1") => Some("hastebin"),
+        Some("2") => Some("paste.gg"),
+        Some("3") => Some("mclo.gs"),
         _ => None,
     };
-    if let Some((service, default_base)) = paste_service
+    if let Some(service) = paste_service
         && !native.contains_key("pastebin_service")
     {
         insert(native, "pastebin_service", &[], Some(service));
-        let custom_base = legacy
-            .get("PastebinCustomAPIBase")
-            .filter(|value| !value.trim().is_empty());
-        insert(
-            native,
-            "pastebin_base_url",
-            &[],
-            Some(custom_base.map_or(default_base, String::as_str)),
-        );
+        insert(native, "pastebin_base_url", &[], legacy.get("PastebinCustomAPIBase"));
     } else if !native.contains_key("pastebin_service") {
         let old_base = legacy.get("PastebinURL").filter(|value| {
             !value.trim().is_empty() && value.trim_end_matches('/') != "https://0x0.st"
@@ -458,7 +450,7 @@ InstanceDir=ignore-this-section
         assert_eq!(prefs.network_retry_limit, 8);
         assert_eq!(prefs.request_timeout_secs, 30);
         assert_eq!(prefs.pastebin_service, "paste.gg");
-        assert_eq!(prefs.pastebin_base_url, "https://paste.gg");
+        assert!(prefs.pastebin_base_url.is_empty());
         assert_eq!(prefs.mod_update_channel, "Release and Beta");
         assert_eq!(prefs.metadata_server_url, "https://example.test/metadata/");
         assert_eq!(prefs.assets_server_url, "http://127.0.0.1:8090/objects/");

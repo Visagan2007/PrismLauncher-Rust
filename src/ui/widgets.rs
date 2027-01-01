@@ -1,6 +1,42 @@
 use crate::ui::localization::tr;
 use super::*;
 
+/// Shared by the global and per-instance Minecraft Tweaks pages.
+/// Checkbox changes save immediately; typing a path uses the editor debounce.
+pub(super) fn native_library_fields(
+    ui: &mut Ui,
+    glfw: (&mut bool, &mut String),
+    openal: (&mut bool, &mut String),
+    sdl: (&mut bool, &mut String),
+) -> (bool, bool) {
+    let filenames = if cfg!(windows) {
+        ["glfw.dll", "OpenAL.dll", "SDL3.dll"]
+    } else if cfg!(target_os = "macos") {
+        ["libglfw.dylib", "libopenal.dylib", "libSDL3.dylib"]
+    } else {
+        ["libglfw.so", "libopenal.so", "libSDL3.so"]
+    };
+    let mut toggled = false;
+    let mut edited = false;
+    for (idx, (name, (enabled, path))) in [("GLFW", glfw), ("OpenAL", openal), ("SDL", sdl)].into_iter().enumerate() {
+        if idx != 0 {
+            ui.add_space(4.0);
+        }
+        toggled |= prism_checkbox(ui, enabled, &format!("Use system installation of {name}")).changed();
+        ui.add_enabled_ui(*enabled, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_sized([134.0, 22.0], egui::Label::new(tr(&format!("{name} library path:"))));
+                let hint = super::localization::tr_args("Path to %1 library file", &[filenames[idx]]);
+                edited |= ui.add_sized(
+                    [ui.available_width(), 22.0],
+                    egui::TextEdit::singleline(path).hint_text(hint),
+                ).changed();
+            });
+        });
+    }
+    (toggled, edited)
+}
+
 pub(super) fn vertical_separator(ui: &mut Ui, height: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(1.0, height), Sense::hover());
     let stroke = ui.visuals().widgets.noninteractive.bg_stroke;

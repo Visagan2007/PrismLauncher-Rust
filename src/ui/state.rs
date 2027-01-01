@@ -656,7 +656,7 @@ pub(super) enum Event {
     ComponentVersions(u64, Result<Vec<ComponentVersionEntry>>),
     DownloadAllFinished(String, Result<()>),
     VersionDepsResolved {
-        instance_path: PathBuf,
+        id: u64,
         explicit_reload: bool,
         result: Result<bool>,
     },
@@ -678,7 +678,6 @@ pub(super) enum Event {
     AtlBrowser(AtlBrowserEvent),
     AtlReview(AtlReviewEvent),
     FlameBrowser(FlameBrowserEvent),
-    CurseForgeKeyChecked(u64, Result<()>),
     FtbApp(FtbAppEvent),
     FtbBrowser(FtbBrowserEvent),
     LegacyFtbBrowser(LegacyFtbBrowserEvent),

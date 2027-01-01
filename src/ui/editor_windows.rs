@@ -365,6 +365,7 @@ impl Launcher {
             } else {
                 self.with_native_editor(id, |launcher| launcher.handle_event(ctx, event));
             }
+            ctx.request_repaint_of(viewport_id(id));
         } else if !matches!(
             event,
             Event::LoaderVersions(..)

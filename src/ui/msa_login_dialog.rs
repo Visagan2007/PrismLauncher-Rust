@@ -325,13 +325,11 @@ impl MsaLoginDialog {
                             .min_size(vec2(250.0, 40.0));
                             if ui.add(btn).clicked() {
                                 ui.ctx().open_url(egui::OpenUrl::new_tab(url.clone()));
-                                ui.ctx().copy_text(url.clone());
-                                *copied_backup = true;
                             }
                             ui.add_space(4.0);
                             if *copied_backup {
                                 ui.label(
-                                    RichText::new(tr("Opened browser and copied link.")).small().weak(),
+                                    RichText::new(tr("Copied")).small().weak(),
                                 );
                             } else if ui
                                 .small_button(tr("Copy sign-in link"))
@@ -502,7 +500,7 @@ fn render_centered_code_row(ui: &mut Ui, user_code: &str, copied: &mut bool) {
                 .strong(),
         );
         ui.add_space(4.0);
-        if ui.button(tr("Copy")).clicked() {
+        if ui.button(tr("Copy")).on_hover_text(tr("Copy code to clipboard")).clicked() {
             ui.ctx().copy_text(user_code.to_owned());
             *copied = true;
         }
@@ -837,6 +835,9 @@ mod tests {
             code_rect
         );
 
+        let (_, browser) = click_button(&ctx, &mut dialog, "Sign in with Microsoft");
+        assert!(browser.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::OpenUrl(_))));
+        assert!(!browser.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))));
         for code in ["ABCD-EFGH", "JKLM-NPQR"] {
             dialog.on_progress(
                 &ctx,

@@ -1058,17 +1058,7 @@ impl Launcher {
         if let Some(world) = double_clicked_world.or(triggered_join)
             && let Some(target) = world_join_target(&world.path, supports_join)
         {
-            if self
-                .accounts
-                .iter()
-                .any(|account| account.matches_key(&self.preferences.active_account))
-            {
-                self.launch_with_target(ui.ctx(), instance.clone(), Some(target), None);
-            } else {
-                self.show_error(anyhow::anyhow!(
-                    "Select a default account in Settings -> Accounts before joining a world."
-                ));
-            }
+            self.launch_with_target(ui.ctx(), instance.clone(), Some(target), None);
         }
 
         if triggered_add

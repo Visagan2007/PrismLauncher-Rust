@@ -151,6 +151,111 @@ pub(super) enum InstallStageKindForTest {
     Installing,
 }
 
+struct OptionalMod<K> {
+    key: K,
+    path: String,
+    selected: bool,
+}
+
+/// Preserve the provider key (a Modrinth path or a CurseForge file ID) independently
+/// of how the path is displayed during the two review steps.
+pub(super) struct FileReview<K> {
+    optional: Vec<OptionalMod<K>>,
+    untrusted: Vec<String>,
+    choosing: bool,
+    warning_shown: Option<std::time::Instant>,
+    confirmed: bool,
+}
+
+impl<K> FileReview<K> {
+    fn new(files: impl Iterator<Item = (K, String)>, untrusted: Vec<String>) -> Self {
+        let optional: Vec<_> = files.map(|(key, path)| OptionalMod {
+            key,
+            path,
+            selected: false,
+        }).collect();
+        Self {
+            choosing: !optional.is_empty(),
+            optional,
+            untrusted,
+            warning_shown: None,
+            confirmed: false,
+        }
+    }
+
+    fn selected(self) -> Vec<K> {
+        self.optional.into_iter().filter(|file| file.selected).map(|file| file.key).collect()
+    }
+
+    fn title(&self) -> &'static str {
+        if self.choosing { "Select Optional Mods" } else { "Easy There!" }
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
+        ui.heading(tr(self.title()));
+        if self.choosing {
+            ui.horizontal_top(|ui| {
+                egui::ScrollArea::both().id_salt("optional-mods").max_height(240.0)
+                    .max_width((ui.available_width() - 114.0).max(80.0))
+                    .show(ui, |ui| {
+                        for file in &mut self.optional {
+                            ui.checkbox(&mut file.selected, &file.path);
+                        }
+                    });
+                ui.vertical(|ui| {
+                    for (label, selected) in [("Select All", true), ("Deselect All", false)] {
+                        if ui.button(tr(label)).clicked() {
+                            for file in &mut self.optional {
+                                file.selected = selected;
+                            }
+                        }
+                    }
+                });
+            });
+            ui.label(tr("Unchecked mods will be disabled."));
+            let (ok, cancel) = dialog_buttons(ui, |ui| {
+                let cancel = ui.button(tr("Cancel")).clicked();
+                (ui.button(tr("OK")).clicked(), cancel)
+            });
+            if ok && !self.untrusted.is_empty() {
+                self.choosing = false;
+                ui.ctx().request_repaint();
+                return (false, false);
+            }
+            return (ok, cancel);
+        }
+
+        let started = self.warning_shown.get_or_insert_with(std::time::Instant::now);
+        let remaining = std::time::Duration::from_secs(3).saturating_sub(started.elapsed());
+        if !remaining.is_zero() {
+            ui.ctx().request_repaint_after(remaining);
+        }
+        ui.horizontal_top(|ui| {
+            super::message_box::paint_status_icon(ui, super::MessageBoxIcon::Warning, 36.0);
+            ui.add(egui::Label::new(tr("The modpack you are installing includes mods which are not hosted on Modrinth or CurseForge:")).wrap());
+        });
+        egui::ScrollArea::vertical().id_salt("untrusted-mods").max_height(120.0).show(ui, |ui| {
+            for path in &self.untrusted {
+                if self.optional.iter().any(|f| !f.selected && f.path == *path) {
+                    ui.label(format!("{path}.disabled"));
+                } else {
+                    ui.label(path);
+                }
+            }
+        });
+        ui.strong(tr("Malicious mods are often distributed through links sent on platforms such as Discord."));
+        ui.label(tr("We strongly recommend only importing modpacks from trusted sources."));
+        ui.add_enabled(remaining.is_zero(), egui::Checkbox::new(
+            &mut self.confirmed, tr("I trust this modpack and wish to proceed regardless"),
+        ));
+        dialog_buttons(ui, |ui| {
+            let cancel = ui.button(tr("Cancel")).clicked();
+            let ok = ui.add_enabled(remaining.is_zero() && self.confirmed, egui::Button::new(tr("OK"))).clicked();
+            (ok, cancel)
+        })
+    }
+}
+
 enum InstallStage {
     InspectingLocal,
     ConfirmRemote(reqwest::Url, super::MessageBoxState),
@@ -159,8 +264,7 @@ enum InstallStage {
     ReviewingAtLauncher(Box<AtlReview>),
     Selecting {
         pack: PreparedMrpack,
-        optional_selected: Vec<bool>,
-        needs_approval: bool,
+        review: FileReview<String>,
     },
     ReviewingCurseForge(FlameReview),
     AcquiringCurseForge(FlameReview, FlameManual),
@@ -1146,12 +1250,12 @@ impl Launcher {
                     self.install_modrinth(ctx, job, pack, Vec::new(), false);
                     return;
                 }
-                let optional_selected = vec![false; pack.optional_files().len()];
-                job.enter_interactive(InstallStage::Selecting {
-                    pack,
-                    optional_selected,
-                    needs_approval,
-                });
+                let optional = pack.optional_files().iter()
+                    .filter(|_| job.target.update.is_none())
+                    .map(|path| (path.clone(), path.clone()));
+                let untrusted = if needs_approval { pack.untrusted_files().to_vec() } else { Vec::new() };
+                let review = FileReview::new(optional, untrusted);
+                job.enter_interactive(InstallStage::Selecting { pack, review });
                 self.modpack_install = Some(job);
             }
             Ok(PreparedArchive::CurseForge(pack, suggested_icon)) => {
@@ -1289,14 +1393,12 @@ impl Launcher {
                 } else {
                     Vec::new()
                 };
-                let needs_review = !untrusted.is_empty()
-                    || pack.manifest.files.values().any(|file| !file.required);
-                let review = FlameReview {
-                    pack,
-                    files,
-                    untrusted,
-                    enabled_optional: Default::default(),
-                };
+                let optional = files.iter().filter(|file| {
+                    pack.manifest.files.get(&file.file_id).is_some_and(|entry| !entry.required)
+                }).map(|file| (file.file_id, format!("{}/{}", file.target_folder, file.file_name)));
+                let choices = FileReview::new(optional, untrusted);
+                let needs_review = choices.choosing || !choices.untrusted.is_empty();
+                let review = FlameReview { pack, files, choices };
                 if needs_review {
                     job.enter_interactive(InstallStage::ReviewingCurseForge(review));
                     self.modpack_install = Some(job);
@@ -1358,7 +1460,7 @@ impl Launcher {
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
         thread::spawn(move || {
             let result = super::run_guarded(|| {
-                let enabled_optional = review.enabled_optional.into_iter().collect::<Vec<_>>();
+                let enabled_optional = review.choices.selected();
                 open_install_store(root, &target).and_then(|store| {
                     let managed = match target.origin {
                         Some(ManagedOrigin::CurseForge(origin)) => Some(origin),
@@ -1668,10 +1770,11 @@ impl Launcher {
 
         if detach {
             let vp_id = egui::ViewportId::from_hash_of("modpack-install-dialog");
-            let raw_title = if job.target.name.trim().is_empty() {
-                "Install Modpack"
-            } else {
-                job.target.name.as_str()
+            let raw_title = match &job.stage {
+                InstallStage::Selecting { review, .. } => review.title(),
+                InstallStage::ReviewingCurseForge(review) => review.choices.title(),
+                _ if job.target.name.trim().is_empty() => "Install Modpack",
+                _ => job.target.name.as_str(),
             };
             let title = super::message_viewport_title(raw_title);
             let mut builder = egui::ViewportBuilder::default()
@@ -1776,19 +1879,9 @@ impl Launcher {
             }
         } else if !disabled && confirm {
             match std::mem::replace(&mut job.stage, InstallStage::Installing) {
-                InstallStage::Selecting {
-                    pack,
-                    optional_selected,
-                    needs_approval,
-                } => {
-                    let enabled = pack
-                        .optional_files()
-                        .iter()
-                        .zip(optional_selected)
-                        .filter(|(_, selected)| *selected)
-                        .map(|(path, _)| path.clone())
-                        .collect();
-                    self.install_modrinth(ctx, job, pack, enabled, needs_approval);
+                InstallStage::Selecting { pack, review } => {
+                    let approved = review.confirmed;
+                    self.install_modrinth(ctx, job, pack, review.selected(), approved);
                     return error_shown;
                 }
                 InstallStage::ReviewingCurseForge(review) => {
@@ -2128,54 +2221,13 @@ fn show_interactive_modpack_contents(
     downloads_dir: &std::path::Path,
     mods_dir: &std::path::Path,
 ) -> (bool, bool) {
-    ui.heading(title);
     match stage {
-        InstallStage::Selecting {
-            pack,
-            optional_selected,
-            needs_approval,
-        } => {
-            if *needs_approval {
-                ui.horizontal_top(|ui| {
-                    super::message_box::paint_status_icon(
-                        ui,
-                        super::MessageBoxIcon::Warning,
-                        36.0,
-                    );
-                    ui.add(
-                        egui::Label::new(
-                            tr("This pack contains files from outside the Modrinth CDN or files bundled in its overrides."),
-                        )
-                        .wrap(),
-                    );
-                });
-                ui.add_space(6.0);
-            }
-            egui::ScrollArea::vertical()
-                .max_height(240.0)
-                .show(ui, |ui| {
-                    if *needs_approval {
-                        for path in pack.untrusted_files() {
-                            ui.label(path);
-                        }
-                    }
-                    if !optional_selected.is_empty() {
-                        ui.label(tr("Select optional mods to enable."));
-                    }
-                    for (path, selected) in pack.optional_files().iter().zip(optional_selected) {
-                        ui.checkbox(selected, path);
-                    }
-                });
-            let confirm_label = if *needs_approval {
-                "Trust and install"
-            } else {
-                "Install"
-            };
-            dialog_buttons(ui, |ui| {
-                (ui.button(confirm_label).clicked(), ui.button(tr("Cancel")).clicked())
-            })
-        }
-        InstallStage::ReviewingCurseForge(review) => review.show(ui),
+        InstallStage::Selecting { review, .. } => return review.show(ui),
+        InstallStage::ReviewingCurseForge(review) => return review.choices.show(ui),
+        _ => ui.heading(title),
+    };
+    match stage {
+        InstallStage::Selecting { .. } | InstallStage::ReviewingCurseForge(_) => unreachable!(),
         InstallStage::AcquiringCurseForge(_, manual) | InstallStage::AcquiringFtb(_, manual) => {
             manual.show(ui, tx, cancelled)
         }
@@ -2310,6 +2362,67 @@ fn prepare_archive(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn optional_mod_review_preserves_choices_and_requires_separate_timed_trust() -> Result<()> {
+        use crate::ui::shell_tests::find_label_recursive;
+        fn frame<K>(review: &mut FileReview<K>, ctx: &Context, events: Vec<egui::Event>) -> (egui::FullOutput, (bool, bool)) {
+            let mut result = (false, false);
+            let output = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 420.0))),
+                events, ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| result = review.show(ui));
+            });
+            (output, result)
+        }
+        fn click<K>(review: &mut FileReview<K>, ctx: &Context, label: &str) -> Result<(bool, bool)> {
+            let pos = find_label_recursive(&frame(review, ctx, vec![]).0, label)?;
+            let mut result = (false, false);
+            for pressed in [true, false] {
+                result = frame(review, ctx, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                }]).1;
+            }
+            Ok(result)
+        }
+        fn choose<K>(review: &mut FileReview<K>, ctx: &Context) -> Result<()> {
+            let out = frame(review, ctx, vec![]).0;
+            find_label_recursive(&out, "Unchecked mods will be disabled.")?;
+            assert!(find_label_recursive(&out, "Easy There!").is_err());
+            assert!(review.optional.iter().all(|f| !f.selected));
+            click(review, ctx, "Select All")?;
+            assert!(review.optional.iter().all(|f| f.selected));
+            click(review, ctx, "Deselect All")?;
+            assert!(review.optional.iter().all(|f| !f.selected));
+            click(review, ctx, "mods/one.jar")?;
+            Ok(())
+        }
+        let ctx = Context::default();
+        let paths = vec![String::from("mods/one.jar"), String::from("mods/two.jar")];
+        let mut flame = FileReview::new([8u32, 19].into_iter().zip(paths.clone()), vec![]);
+        choose(&mut flame, &ctx)?;
+        assert_eq!(click(&mut flame, &ctx, "OK")?, (true, false));
+        assert_eq!(flame.selected(), [8]);
+        let mut mr = FileReview::new(paths.iter().cloned().zip(paths.clone()), paths.clone());
+        choose(&mut mr, &ctx)?;
+        assert_eq!(click(&mut mr, &ctx, "OK")?, (false, false));
+        let out = frame(&mut mr, &ctx, vec![]).0;
+        find_label_recursive(&out, "Easy There!")?;
+        find_label_recursive(&out, "mods/one.jar")?;
+        find_label_recursive(&out, "mods/two.jar.disabled")?;
+        let trust = "I trust this modpack and wish to proceed regardless";
+        click(&mut mr, &ctx, trust)?;
+        assert!(!mr.confirmed);
+        assert_eq!(click(&mut mr, &ctx, "OK")?, (false, false));
+        assert_eq!(click(&mut mr, &ctx, "Cancel")?, (false, true));
+        mr.warning_shown = Some(std::time::Instant::now() - std::time::Duration::from_secs(3));
+        assert_eq!(click(&mut mr, &ctx, "OK")?, (false, false));
+        click(&mut mr, &ctx, trust)?;
+        assert_eq!(click(&mut mr, &ctx, "OK")?, (true, false));
+        assert_eq!(mr.selected(), ["mods/one.jar"]);
+        Ok(())
+    }
 
     #[test]
     fn curseforge_resource_install_records_download_and_project_metadata() -> Result<()> {

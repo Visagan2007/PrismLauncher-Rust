@@ -1114,6 +1114,10 @@ fn render_export_tree_view(
 
     let mut action: Option<TreeAction> = None;
     let tree_focus_id = ui.make_persistent_id(("export_tree_focus", &form.instance.id, form.format as u8));
+    // Keyboard navigation stays on the tree even when its focused row scrolls out of view.
+    let tree_rect = Rect::from_min_size(ui.next_widget_position(), vec2(width, total_h));
+    let tree = ui.interact(tree_rect, tree_focus_id, Sense::focusable_noninteractive());
+    super::accessibility::container(ui.ctx(), tree.id, egui::accesskit::Role::Tree, &tr("Files"));
 
     let mut visible: Vec<VisibleTreeRow> = Vec::new();
     egui::Frame::new()
@@ -1257,6 +1261,15 @@ fn render_export_tree_view(
                             ui.make_persistent_id(("exp_chk", &row.rel_path)),
                             Sense::click(),
                         );
+                        check_resp.widget_info(|| egui::WidgetInfo::selected(
+                            egui::WidgetType::Checkbox, check_resp.enabled(),
+                            row.state == CheckState::Checked, &row.name,
+                        ));
+                        if row.state == CheckState::PartiallyChecked {
+                            ui.ctx().accesskit_node_builder(check_resp.id, |node| {
+                                node.set_toggled(egui::accesskit::Toggled::Mixed);
+                            });
+                        }
                         paint_checkbox_indicator(p, check_rect, row.state, check_resp.hovered(), pal);
 
                         if row.is_dir {
@@ -1290,13 +1303,14 @@ fn render_export_tree_view(
                         if chevron_resp.as_ref().is_some_and(|r| r.clicked()) {
                             action = Some(TreeAction::ToggleExpand(row.rel_path.clone()));
                         } else if check_resp.clicked() {
-                            ui.memory_mut(|m| m.request_focus(tree_focus_id));
+                            tree.request_focus();
+                            form.focused_rel_path = Some(row.rel_path.clone());
                             action = Some(TreeAction::ToggleCheck(row.rel_path.clone()));
                         } else if row.is_dir && row.has_children && row_resp.double_clicked() {
-                            ui.memory_mut(|m| m.request_focus(tree_focus_id));
+                            tree.request_focus();
                             action = Some(TreeAction::ToggleExpand(row.rel_path.clone()));
                         } else if row_resp.clicked() {
-                            ui.memory_mut(|m| m.request_focus(tree_focus_id));
+                            tree.request_focus();
                             let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
                             if shift {
                                 action = Some(TreeAction::SelectRange(idx));
@@ -1310,8 +1324,7 @@ fn render_export_tree_view(
                 });
         });
 
-    let tree_focused = ui.memory(|m| m.has_focus(tree_focus_id));
-    if action.is_none() && tree_focused && !visible.is_empty() {
+    if action.is_none() && tree.has_focus() && !visible.is_empty() {
         let current_idx = form
             .focused_rel_path
             .as_deref()
@@ -2169,6 +2182,52 @@ mod tests {
         assert_eq!(format_file_size(2918), "2.85 KiB");
         assert_eq!(format_file_size(1320), "1.29 KiB");
         assert_eq!(format_file_size(1048576), "1.00 MiB");
+    }
+
+    #[test]
+    fn export_child_checkbox_keeps_accessible_focus() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned())?;
+        let instance = store.create("Export", "", "1.21.1", "grass")?;
+        let mods = instance.game_dir().join("mods");
+        fs::create_dir_all(&mods)?;
+        fs::write(mods.join("test.jar"), b"test")?;
+        fs::write(mods.join("other.jar"), b"other")?;
+        let mut form = PackExportForm::new_with_format(instance, Format::Modrinth);
+        form.ensure_loaded(&store, 4096);
+        let folder = &mut form.tree.as_mut().unwrap()[0];
+        assert_eq!(folder.name, "mods");
+        folder.expanded = true;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut consumer = None;
+        let mut frame = |events| {
+            let output = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_export_tree_view(ui, &ExportPalette::from_ctx(ctx), &mut form, 500.0, 300.0);
+                });
+            });
+            super::super::accessibility::verify_tree_update(
+                &mut consumer, output.platform_output.accesskit_update.unwrap(),
+            );
+            output.shapes
+        };
+        let shapes = frame(vec![]);
+        let pos = shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text() == "test.jar" =>
+                Some(pos2(t.pos.x - 37.0, t.pos.y + t.galley.size().y / 2.0)),
+            _ => None,
+        }).expect("test.jar row");
+        for pressed in [true, false] {
+            frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        frame(vec![]);
+        let folder = &form.tree.as_ref().unwrap()[0];
+        assert_eq!(folder.check_state(), CheckState::PartiallyChecked);
+        assert!(!folder.children.iter().find(|file| file.name == "test.jar").unwrap().checked);
+        Ok(())
     }
 
     #[test]

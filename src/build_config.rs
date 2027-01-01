@@ -65,20 +65,16 @@ pub const DEFAULT_MSA_CLIENT_ID: &str = "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb";
 
 /// Validates a lowercase UUID v4 string (`8-4-4-4-12` hex with version `4` and variant `[89ab]`).
 pub fn is_valid_msa_client_id(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    if bytes.len() != 36 {
-        return false;
-    }
-    for (idx, &byte) in bytes.iter().enumerate() {
-        if matches!(idx, 8 | 13 | 18 | 23) {
-            if byte != b'-' {
-                return false;
-            }
-        } else if !matches!(byte, b'0'..=b'9' | b'a'..=b'f') {
-            return false;
-        }
-    }
-    bytes[14] == b'4' && matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
+    value.len() == 36 && is_msa_client_id_prefix(value)
+}
+
+pub(crate) fn is_msa_client_id_prefix(value: &str) -> bool {
+    value.len() <= 36 && value.bytes().enumerate().all(|(index, byte)| match index {
+        8 | 13 | 18 | 23 => byte == b'-',
+        14 => byte == b'4',
+        19 => matches!(byte, b'8' | b'9' | b'a' | b'b'),
+        _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
+    })
 }
 
 fn compile_time_msa_client_id() -> Option<&'static str> {

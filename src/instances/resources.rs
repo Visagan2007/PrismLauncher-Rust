@@ -2016,9 +2016,9 @@ pub struct ExportListOptions {
 impl Default for ExportListOptions {
     fn default() -> Self {
         Self {
-            version: true,
+            version: false,
             authors: false,
-            url: true,
+            url: false,
             filename: false,
             custom_template: "{name} ({version}) - {url}".into(),
         }
@@ -2031,143 +2031,87 @@ pub fn export_mod_list(
     opts: &ExportListOptions,
 ) -> String {
     match format {
-        ExportListFormat::Html => {
-            let mut out = String::from("<html><body><ul>\n");
+        ExportListFormat::Html | ExportListFormat::Markdown | ExportListFormat::Plaintext => {
+            let escape = |value: &str| match format {
+                ExportListFormat::Html => escape_html(value),
+                ExportListFormat::Markdown => escape_markdown(value),
+                _ => value.to_owned(),
+            };
+            let mut lines = Vec::with_capacity(entries.len());
             for e in entries {
                 let url = e.effective_homepage();
-                let name = escape_html(&e.name);
-                let title = if opts.url && !url.is_empty() {
-                    format!("<a href=\"{}\">{name}</a>", escape_html(&url))
-                } else {
-                    name
-                };
-                let mut extras = Vec::new();
+                let mut line = escape(&e.name);
+                if opts.url && !url.is_empty() {
+                    line = match format {
+                        ExportListFormat::Html => format!("<a href=\"{}\">{line}</a>", escape_html(&url)),
+                        ExportListFormat::Markdown => format!("[{line}]({url})"),
+                        _ => format!("{line} ({url})"),
+                    };
+                }
                 if opts.version && !e.effective_version().is_empty() {
-                    extras.push(format!("v{}", escape_html(e.effective_version())));
+                    line.push_str(&format!(" [{}]", escape(e.effective_version())));
                 }
                 if opts.authors && !e.authors.is_empty() {
-                    extras.push(format!("by {}", escape_html(&e.authors.join(", "))));
+                    line.push_str(&format!(" by {}", escape(&e.authors.join(", "))));
                 }
                 if opts.filename {
-                    extras.push(format!("[{}]", escape_html(&e.file_name)));
+                    line.push_str(&format!(" ({})", escape(&e.file_name)));
                 }
-                let suffix = if extras.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", extras.join(", "))
-                };
-                out.push_str(&format!("<li>{title}{suffix}</li>\n"));
+                lines.push(match format {
+                    ExportListFormat::Html => format!("<li>{line}</li>"),
+                    ExportListFormat::Markdown => format!("- {line}"),
+                    _ => line,
+                });
             }
-            out.push_str("</ul></body></html>");
-            out
-        }
-        ExportListFormat::Markdown => {
-            let mut out = String::new();
-            for e in entries {
-                let url = e.effective_homepage();
-                let title = if opts.url && !url.is_empty() {
-                    format!("[{}]({})", e.name, url)
-                } else {
-                    e.name.clone()
-                };
-                let mut extras = Vec::new();
-                if opts.version && !e.effective_version().is_empty() {
-                    extras.push(e.effective_version().to_owned());
-                }
-                if opts.authors && !e.authors.is_empty() {
-                    extras.push(format!("by {}", e.authors.join(", ")));
-                }
-                if opts.filename {
-                    extras.push(format!("`{}`", e.file_name));
-                }
-                if extras.is_empty() {
-                    out.push_str(&format!("- {title}\n"));
-                } else {
-                    out.push_str(&format!("- {title} ({})\n", extras.join(", ")));
-                }
+            if format == ExportListFormat::Html {
+                format!("<html><body><ul>\n\t{}\n</ul></body></html>", lines.join("\n\t"))
+            } else {
+                lines.join("\n")
             }
-            out
-        }
-        ExportListFormat::Plaintext => {
-            let mut out = String::new();
-            for e in entries {
-                let mut parts = vec![e.name.clone()];
-                if opts.version && !e.effective_version().is_empty() {
-                    parts.push(e.effective_version().to_owned());
-                }
-                if opts.authors && !e.authors.is_empty() {
-                    parts.push(format!("by {}", e.authors.join(", ")));
-                }
-                if opts.url && !e.effective_homepage().is_empty() {
-                    parts.push(e.effective_homepage());
-                }
-                if opts.filename {
-                    parts.push(e.file_name.clone());
-                }
-                out.push_str(&parts.join(" - "));
-                out.push('\n');
-            }
-            out
         }
         ExportListFormat::Json => {
-            let rows: Vec<Value> = entries
-                .iter()
-                .map(|e| {
-                    let mut obj = json!({
-                        "name": e.name,
-                        "mod_id": e.internal_id,
-                        "enabled": e.enabled,
-                    });
-                    if opts.version {
-                        obj["version"] = json!(e.effective_version());
-                    }
-                    if opts.authors {
-                        obj["authors"] = json!(e.authors);
-                    }
-                    if opts.url {
-                        obj["url"] = json!(e.effective_homepage());
-                    }
-                    if opts.filename {
-                        obj["filename"] = json!(e.file_name);
-                    }
-                    obj
-                })
-                .collect();
-            serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".into())
+            let rows: Vec<Value> = entries.iter().map(|e| {
+                let mut row = json!({"name": e.name});
+                let url = e.effective_homepage();
+                if opts.url && !url.is_empty() {
+                    row["url"] = json!(url);
+                }
+                if opts.version && !e.effective_version().is_empty() {
+                    row["version"] = json!(e.effective_version());
+                }
+                if opts.authors && !e.authors.is_empty() {
+                    row["authors"] = json!(e.authors);
+                }
+                if opts.filename {
+                    row["filename"] = json!(e.file_name);
+                }
+                row
+            }).collect();
+            // QJsonDocument::Indented uses four spaces and ends with a line feed.
+            let formatter = serde_json::ser::PrettyFormatter::with_indent(b"    ");
+            let mut bytes = Vec::new();
+            let mut serializer = serde_json::Serializer::with_formatter(&mut bytes, formatter);
+            rows.serialize(&mut serializer).expect("JSON values serialize into a Vec");
+            bytes.push(b'\n');
+            String::from_utf8(bytes).expect("serde_json emits UTF-8")
         }
         ExportListFormat::Csv => {
-            let mut headers = vec!["Name"];
-            if opts.version {
-                headers.push("Version");
-            }
-            if opts.authors {
-                headers.push("Authors");
-            }
-            if opts.url {
-                headers.push("URL");
-            }
-            if opts.filename {
-                headers.push("Filename");
-            }
-            let mut out = format!("{}\n", headers.join(","));
-            for e in entries {
+            entries.iter().map(|e| {
                 let mut cols = vec![csv_cell(&e.name)];
+                if opts.url {
+                    cols.push(csv_cell(&e.effective_homepage()));
+                }
                 if opts.version {
                     cols.push(csv_cell(e.effective_version()));
                 }
                 if opts.authors {
-                    cols.push(csv_cell(&e.authors.join("; ")));
-                }
-                if opts.url {
-                    cols.push(csv_cell(&e.effective_homepage()));
+                    cols.push(csv_cell(&e.authors.join(",")));
                 }
                 if opts.filename {
                     cols.push(csv_cell(&e.file_name));
                 }
-                out.push_str(&cols.join(","));
-                out.push('\n');
-            }
-            out
+                cols.join(",")
+            }).collect::<Vec<_>>().join("\n")
         }
         ExportListFormat::Custom => {
             static PLACEHOLDER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -2191,9 +2135,21 @@ pub fn export_mod_list(
                 out.push_str(&line);
                 out.push('\n');
             }
+            out.pop();
             out
         }
     }
+}
+
+fn escape_markdown(s: &str) -> String {
+    let mut result = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if r"\`*_{}[]<>()#+-.!|".contains(ch) {
+            result.push('\\');
+        }
+        result.push(ch);
+    }
+    result
 }
 
 fn escape_html(s: &str) -> String {
@@ -2389,7 +2345,7 @@ mod resource_tests {
         assert!(export_mod_list(&refs, ExportListFormat::Markdown, &opts).contains("- Faithful"));
         assert!(export_mod_list(&refs, ExportListFormat::Plaintext, &opts).contains("Faithful"));
         assert!(export_mod_list(&refs, ExportListFormat::Json, &opts).contains("Faithful"));
-        assert!(export_mod_list(&refs, ExportListFormat::Csv, &opts).contains("Name,"));
+        assert_eq!(export_mod_list(&refs, ExportListFormat::Csv, &opts), refs[0].name);
         assert!(export_mod_list(&refs, ExportListFormat::Custom, &opts).contains("Faithful"));
         let mut entry = scanned_disabled[0].clone();
         entry.name = "Mod named {filename}".to_owned();
@@ -2398,7 +2354,7 @@ mod resource_tests {
             ..opts
         };
         assert_eq!(export_mod_list(&[&entry], ExportListFormat::Custom, &custom),
-            format!("Mod named {{filename}} - {} - {{unknown}}\n", entry.file_name));
+            format!("Mod named {{filename}} - {} - {{unknown}}", entry.file_name));
 
         write_pw_toml(
             &packs_dir,

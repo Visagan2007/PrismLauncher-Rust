@@ -9,6 +9,32 @@ const GROUP_CONTROL_HEIGHT: f32 = 24.0;
 const GROUP_BUTTON_GAP: f32 = 8.0;
 const NEWS_MARGIN: i8 = 11;
 
+pub(super) fn player_name_edit(ui: &mut Ui, name: &mut String, allow_invalid: bool, focus: &mut bool) -> Response {
+    let previous = name.clone();
+    let id = ui.next_auto_id();
+    let state = egui::TextEdit::load_state(ui.ctx(), id);
+    let mut output = egui::TextEdit::singleline(name).id(id).desired_width(ui.available_width()).show(ui);
+    let invalid = !allow_invalid && (name.len() > 16
+        || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'));
+    if output.response.changed() && invalid {
+        *name = previous;
+        if let Some(state) = state {
+            state.store(ui.ctx(), id);
+        }
+        ui.ctx().request_repaint();
+    }
+    if *focus && !ui.is_sizing_pass() {
+        output.response.request_focus();
+        let end = egui::text::CCursor::new(name.chars().count());
+        output.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::default(), end,
+        )));
+        output.state.store(ui.ctx(), output.response.id);
+        *focus = false;
+    }
+    output.response
+}
+
 fn change_group_dialog_widths(ctx: &Context) -> (f32, f32) {
     let label_width = |label| ctx.fonts(|fonts| {
         fonts.layout_no_wrap(tr(label).into_owned(), FontId::proportional(12.5), Color32::WHITE).size().x
@@ -183,6 +209,7 @@ pub(super) enum MessageContinuation {
     },
     ProfilerLaunch { instance_id: String, prompt: crate::minecraft::profiler::ProfilerPrompt },
     ReauthMsaAndLaunch(Box<(Instance, Option<LaunchTarget>, String)>),
+    NoAccounts(Box<AccountLaunchRequest>),
     OfferDemoLaunch(Instance, Option<LaunchTarget>),
     OpenUpdateRelease(String),
     RenameInstanceFolder { instance: Instance, target_id: String },
@@ -304,6 +331,12 @@ pub(super) struct LaunchAccountDraft {
     pub(super) mode: LaunchSessionMode,
     pub(super) selected: Option<String>,
     pub(super) make_default: bool,
+}
+
+pub(super) struct AccountLaunchRequest {
+    pub(super) instance: Instance,
+    pub(super) target: Option<LaunchTarget>,
+    pub(super) mode: LaunchSessionMode,
 }
 
 
@@ -483,7 +516,7 @@ impl Launcher {
                     match dialog {
                         Dialog::Settings(_) => {
                             self.restore_settings_backup(ctx);
-                            self.resume_after_settings();
+                            self.resume_after_settings(ctx);
                         }
                         Dialog::Demo(..) => self.resume_edit_instance(),
                         Dialog::ProfileSetup(state) => {
@@ -544,7 +577,7 @@ impl Launcher {
                         }
                     }
                 });
-                ui.checkbox(&mut draft.make_default, tr("Use as global default"));
+                ui.checkbox(&mut draft.make_default, tr("Use as default?"));
                 let (ok, cancel) = dialog_buttons(ui, |ui| (
                     ui.add_enabled(draft.selected.is_some(), egui::Button::new(tr("OK"))).clicked(),
                     ui.button(tr("Cancel")).clicked(),
@@ -564,17 +597,13 @@ impl Launcher {
             }
             Dialog::Export(form) => self.pack_export_dialog(ui, form, body_height),
             Dialog::Demo(instance, draft) => {
-                ui.label(tr("Player name"));
-                let input = ui.add(egui::TextEdit::singleline(&mut draft.name).desired_width(ui.available_width()));
-                if draft.focus && !ui.is_sizing_pass() {
-                    input.request_focus();
-                    draft.focus = false;
-                }
+                ui.label(tr("Choose your demo mode player name"));
+                let input = player_name_edit(ui, &mut draft.name, draft.allow_invalid, &mut draft.focus);
                 ui.checkbox(&mut draft.allow_invalid, tr("Allow invalid usernames"))
                     .on_hover_text(tr("Valid names use 3–16 English letters, numbers, or underscores."));
                 let valid = auth::valid_demo_name(&draft.name, draft.allow_invalid);
                 let (play, cancel) = dialog_buttons(ui, |ui| (
-                    ui.add_enabled(valid, egui::Button::new(tr("Play Demo"))).clicked(),
+                    ui.add_enabled(valid, egui::Button::new(tr("OK"))).clicked(),
                     ui.button(tr("Cancel")).clicked(),
                 ));
                 if valid && (play || pressed_enter(ui, &input)) && !ui.is_sizing_pass() {
@@ -602,14 +631,8 @@ impl Launcher {
                         ui.label(tr("The Minecraft authentication servers are currently unavailable. Minecraft will launch in offline mode."));
                     }
                 }
-                ui.label(tr("Player name"));
-                let input = ui.add(
-                    egui::TextEdit::singleline(&mut draft.name).desired_width(ui.available_width()),
-                );
-                if draft.focus && !ui.is_sizing_pass() {
-                    input.request_focus();
-                    draft.focus = false;
-                }
+                ui.label(tr("Choose your offline mode player name"));
+                let input = player_name_edit(ui, &mut draft.name, draft.allow_invalid, &mut draft.focus);
                 ui.checkbox(&mut draft.allow_invalid, tr("Allow invalid usernames"))
                     .on_hover_text(tr("Valid names use 3–16 English letters, numbers, or underscores."));
                 let valid = auth::valid_demo_name(&draft.name, draft.allow_invalid);
@@ -1120,10 +1143,10 @@ impl Launcher {
             Dialog::Copy(_) => ("Copy Instance".into(), "copy-instance", true),
             Dialog::ImportResource(_) => ("Import Resource".into(), "import-resource", true),
             Dialog::Shortcut(..) => ("Create Instance Shortcut".into(), "create-shortcut", true),
-            Dialog::Demo(..) => ("Choose Demo Player Name".into(), "demo-name", false),
+            Dialog::Demo(..) => ("Player name".into(), "demo-name", false),
             Dialog::ChooseOfflineName(draft) => (
                 match draft.reason {
-                    OfflineLaunchReason::Explicit => "Choose Offline Player Name",
+                    OfflineLaunchReason::Explicit => "Player name",
                     OfflineLaunchReason::ConnectionLost => "No internet connection",
                     OfflineLaunchReason::AuthenticationUnavailable => "Auth servers offline",
                 }.into(),
@@ -1131,7 +1154,7 @@ impl Launcher {
                 false,
             ),
             Dialog::ChooseLaunchAccount(..) => ("Select Account".into(), "launch-account", false),
-            Dialog::ProfileSetup(..) => ("Profile Setup".into(), "profile-setup", false),
+            Dialog::ProfileSetup(..) => ("Choose Minecraft name".into(), "profile-setup", false),
             Dialog::RenameGroup { .. } => ("Rename group".into(), "rename-group", false),
             Dialog::About(_) => (format!("About {APP_DISPLAY_NAME}"), "about", false),
             Dialog::News { .. } => ("News".into(), "launcher-news", true),
@@ -1605,7 +1628,7 @@ impl Launcher {
                     if !matches!(self.dialog, Some(Dialog::Skins(_))) {
                         self.clear_settings_ui_state();
                         if self.dialog.is_none() {
-                            self.resume_after_settings();
+                            self.resume_after_settings(ctx);
                         }
                     }
                 }
@@ -1879,7 +1902,7 @@ impl Launcher {
                     ctx.open_url(egui::OpenUrl::new_tab(url));
                 }
             }
-            MessageContinuation::ResumeAfterSettings => self.resume_after_settings(),
+            MessageContinuation::ResumeAfterSettings => self.resume_after_settings(ctx),
             MessageContinuation::ProfilerLaunch { instance_id, prompt } => {
                 let current = self.active_launch.as_ref().is_some_and(|launch| {
                     launch.instance_id == instance_id && launch.started_at.is_none()
@@ -1974,9 +1997,18 @@ impl Launcher {
                     }
                 }
             }
+            MessageContinuation::NoAccounts(request) => {
+                if result == MessageBoxResult::Triggered("yes") {
+                    self.pending_account_launch = Some(request);
+                    self.settings_backup = Some(self.preferences.clone());
+                    self.dialog = Some(Dialog::Settings(SettingPage::Accounts));
+                } else {
+                    self.continue_account_launch(ctx, *request);
+                }
+            }
             MessageContinuation::OfferDemoLaunch(instance, target) => {
                 if result == MessageBoxResult::Triggered("yes") {
-                    self.launch_demo(instance, target);
+                    self.choose_demo_name(instance, target);
                 }
             }
             MessageContinuation::RenameInstanceFolder { instance, target_id } => {
@@ -2274,7 +2306,7 @@ impl Launcher {
             ),
         )
         .with_buttons([MessageButton::yes(), MessageButton::no()])
-        .with_default("no")
+        .with_default("yes")
         .with_checkbox("Remember my choice")
         .with_escape_closes(true);
         self.open_message_box(

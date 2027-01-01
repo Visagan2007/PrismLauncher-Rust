@@ -724,7 +724,7 @@ impl Default for Preferences {
             permgen_mb: Some(128),
             warn_low_memory: true,
             pastebin_service: "mclo.gs".into(),
-            pastebin_base_url: "https://api.mclo.gs".into(),
+            pastebin_base_url: String::new(),
             legacy_pastebin_url: String::new(),
             asked_about_automatic_java: false,
             metadata_server_url: String::new(),
@@ -900,6 +900,12 @@ impl Preferences {
         let mut preferences: Self = serde_json::from_value(serde_json::Value::Object(saved))
             .context("Reading launcher settings")?;
         preferences.normalize_download_servers();
+        // Older settings serialized the built-in endpoint as if it were an override.
+        if crate::services::mclogs::paste_endpoint(&preferences.pastebin_service)
+            .is_some_and(|(base, _)| base == preferences.pastebin_base_url.trim_end_matches('/'))
+        {
+            preferences.pastebin_base_url.clear();
+        }
         Ok(preferences)
     }
 

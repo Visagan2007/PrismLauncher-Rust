@@ -95,6 +95,9 @@ pub(super) struct NewForm {
 
     pub(super) mod_loader: ModLoaderChoice,
     pub(super) loader_version: String,
+    // Refresh resets the list selection, but the draft keeps the user's choice.
+    pub(super) version_highlight_cleared: bool,
+    pub(super) loader_highlight_cleared: bool,
     pub(super) available_loaders: Vec<minecraft::LoaderVersionInfo>,
     pub(super) loader_search: String,
     pub(super) loaders_loading: bool,
@@ -146,6 +149,8 @@ impl Default for NewForm {
             filter_experiments: false,
             mod_loader: ModLoaderChoice::None,
             loader_version: String::new(),
+            version_highlight_cleared: false,
+            loader_highlight_cleared: false,
             available_loaders: Vec::new(),
             loader_search: String::new(),
             loaders_loading: false,
@@ -886,7 +891,8 @@ impl Launcher {
                 NewInstanceTab::Ftb => "https://prismlauncher.org/wiki/help-pages/FTB-platform",
                 NewInstanceTab::FtbLegacy => "https://prismlauncher.org/wiki/help-pages/FTB-legacy",
                 NewInstanceTab::Technic => "https://prismlauncher.org/wiki/help-pages/Technic-platform",
-                _ => WIKI,
+                NewInstanceTab::Custom => "https://prismlauncher.org/wiki/help-pages/Vanilla-platform",
+                NewInstanceTab::Import => "https://prismlauncher.org/wiki/help-pages/Zip-import",
             };
             ui.ctx().open_url(egui::OpenUrl::new_tab(url));
         }
@@ -1149,6 +1155,7 @@ impl Launcher {
                 .find(|v| v.kind == "release")
                 .map(|v| v.id.as_str());
             let prev_version = form.version.clone();
+            let mut new_selection = String::new();
 
             let outcome = Self::render_version_select_widget(
                 ui,
@@ -1164,7 +1171,7 @@ impl Launcher {
                     allow_manual_entry: self.version_error.is_some() && self.versions.is_empty(),
                     scroll_to_selection: false,
                 },
-                &mut form.version,
+                if form.version_highlight_cleared { &mut new_selection } else { &mut form.version },
                 &mut form.search,
                 visible.len(),
                 |idx| {
@@ -1178,6 +1185,10 @@ impl Launcher {
                     }
                 },
             );
+            if !new_selection.is_empty() {
+                form.version = new_selection;
+                form.version_highlight_cleared = false;
+            }
             enter |= outcome.manual_enter;
             if outcome.retry_clicked {
                 self.load_versions(ui.ctx());
@@ -1201,6 +1212,7 @@ impl Launcher {
                     .add_sized([PANEL_WIDTH, 23.0], egui::Button::new(tr("Refresh")))
                     .clicked()
                 {
+                    form.version_highlight_cleared = true;
                     self.load_versions(ui.ctx());
                 }
             });
@@ -1212,6 +1224,7 @@ impl Launcher {
                 }
             }
             if form.version != prev_version {
+                form.version_highlight_cleared = false;
                 ui.ctx().request_repaint();
                 if form.mod_loader.uid().is_some() {
                     self.load_loaders(ui.ctx(), form);
@@ -1245,6 +1258,7 @@ impl Launcher {
                 )
             };
 
+            let mut new_selection = String::new();
             let loader_outcome = Self::render_version_select_widget(
                 ui,
                 VersionSelectSpec {
@@ -1259,7 +1273,7 @@ impl Launcher {
                     allow_manual_entry: false,
                     scroll_to_selection: false,
                 },
-                &mut form.loader_version,
+                if form.loader_highlight_cleared { &mut new_selection } else { &mut form.loader_version },
                 &mut form.loader_search,
                 visible_loaders.len(),
                 |idx| {
@@ -1273,16 +1287,19 @@ impl Launcher {
                     }
                 },
             );
+            if !new_selection.is_empty() {
+                form.loader_version = new_selection;
+                form.loader_highlight_cleared = false;
+            }
             if loader_outcome.search_changed {
+                form.loader_highlight_cleared = false;
                 let updated = filter_loader_versions(&form.available_loaders, &form.loader_search);
                 form.loader_version = updated
                     .first()
                     .map(|&idx| form.available_loaders[idx].version.clone())
                     .unwrap_or_default();
             }
-            if loader_outcome.retry_clicked {
-                self.load_loaders(ui.ctx(), form);
-            }
+
 
             // Mod Loader QGroupBox + Refresh Column
             ui.vertical(|ui| {
@@ -1310,8 +1327,9 @@ impl Launcher {
                         .add_sized([PANEL_WIDTH, 23.0], egui::Button::new(tr("Refresh")))
                         .clicked();
                 });
-                if refresh_clicked {
-                    self.load_loaders(ui.ctx(), form);
+                if refresh_clicked || loader_outcome.retry_clicked {
+                    form.loader_highlight_cleared = true;
+                    self.request_loader_versions(ui.ctx(), form);
                 }
             });
         });

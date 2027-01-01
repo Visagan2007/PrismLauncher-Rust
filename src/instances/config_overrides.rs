@@ -7,6 +7,26 @@ use anyhow::{Result, ensure};
 use super::ini::{Ini, read_config, write_atomic};
 use super::{Instance, InstanceJavaSettings, LaunchCommands, Store};
 
+pub(super) fn write_commands(ini: &mut Ini, commands: Option<&LaunchCommands>) -> Result<()> {
+    ini.set("OverrideCommands", if commands.is_some() { "true" } else { "false" });
+    if let Some(commands) = commands {
+        for (key, value) in [
+            ("PreLoadCommand", &commands.pre_load),
+            ("PreLaunchCommand", &commands.pre_launch),
+            ("WrapperCommand", &commands.wrapper),
+            ("PostExitCommand", &commands.post_exit),
+        ] {
+            ensure!(!value.contains('\0'), "Invalid NUL in {key}");
+            ini.set(key, value);
+        }
+    } else {
+        for key in ["PreLoadCommand", "PreLaunchCommand", "WrapperCommand", "PostExitCommand"] {
+            ini.remove(key);
+        }
+    }
+    Ok(())
+}
+
 /// Supported mod download loader keys and display names in exact upstream UI order.
 pub const MOD_LOADER_OPTIONS: &[(&str, &str)] = &[
     ("neoforge", "NeoForge"),
@@ -595,24 +615,7 @@ impl InstanceAllSettings {
             ini.remove("UseZink");
         }
 
-        // Custom Commands
-        ini.set("OverrideCommands", bool_str(self.override_commands));
-        if self.override_commands {
-            for (k, v) in [
-                ("PreLoadCommand", &self.commands.pre_load),
-                ("PreLaunchCommand", &self.commands.pre_launch),
-                ("WrapperCommand", &self.commands.wrapper),
-                ("PostExitCommand", &self.commands.post_exit),
-            ] {
-                ensure!(!v.contains('\0'), "Invalid NUL in {k}");
-                ini.set(k, v);
-            }
-        } else {
-            ini.remove("PreLoadCommand");
-            ini.remove("PreLaunchCommand");
-            ini.remove("WrapperCommand");
-            ini.remove("PostExitCommand");
-        }
+        write_commands(ini, self.override_commands.then_some(&self.commands))?;
 
         // Environment Variables
         ini.set("OverrideEnv", bool_str(self.override_env));

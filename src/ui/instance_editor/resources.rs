@@ -623,9 +623,9 @@ impl ExportModListModal {
             instance_name,
             entries,
             format: ExportListFormat::Html,
-            version: true,
-            authors: true,
-            url: true,
+            version: false,
+            authors: false,
+            url: false,
             filename: false,
             custom_template: example_template(ExportListFormat::Html).to_owned(),
             template_dirty: false,
@@ -647,6 +647,31 @@ impl ExportModListModal {
         self.output = export_mod_list(&refs, self.format, &opts);
         if !self.template_dirty && self.format != ExportListFormat::Custom {
             self.custom_template = example_template(self.format).to_owned();
+        }
+    }
+
+    fn preview(&self, ui: &mut Ui) {
+        // Only the generated list is rich text. Metadata stays literal even if it contains markup.
+        for entry in &self.entries {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.label("• ");
+                let url = entry.effective_homepage();
+                if self.url && (url.starts_with("https://") || url.starts_with("http://")) {
+                    ui.hyperlink_to(&entry.name, url);
+                } else {
+                    ui.label(&entry.name);
+                }
+                if self.version && !entry.effective_version().is_empty() {
+                    ui.label(format!(" [{}]", entry.effective_version()));
+                }
+                if self.authors && !entry.authors.is_empty() {
+                    ui.label(format!(" by {}", entry.authors.join(", ")));
+                }
+                if self.filename {
+                    ui.label(format!(" ({})", entry.file_name));
+                }
+            });
         }
     }
 
@@ -2678,19 +2703,18 @@ impl Launcher {
                 }
 
                 ui.add_space(4.0);
-                let mut changed = false;
+                ui.label(tr("Template"));
+                let template = egui::TextEdit::multiline(&mut exp.custom_template)
+                    .desired_rows(2)
+                    .desired_width(ui.available_width())
+                    .show(ui);
+                let mut changed = template.response.changed();
+                if changed && exp.custom_template != example_template(exp.format) {
+                    exp.format = ExportListFormat::Custom;
+                    exp.template_dirty = true;
+                }
+                ui.label(tr("Optional Info"));
                 if exp.format == ExportListFormat::Custom {
-                    ui.label(tr("Template (placeholders: {name}, {mod_id}, {url}, {version}, {authors}, {filename})"));
-                    if ui
-                        .add(
-                            egui::TextEdit::multiline(&mut exp.custom_template)
-                                .desired_rows(2)
-                                .desired_width(ui.available_width()),
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
                     ui.horizontal(|ui| {
                         for (label, tok) in [
                             ("Version", "{version}"),
@@ -2699,7 +2723,22 @@ impl Launcher {
                             ("Filename", "{filename}"),
                         ] {
                             if ui.button(label).clicked() {
-                                exp.custom_template.push_str(tok);
+                                use egui::TextBuffer;
+                                let mut state = template.state.clone();
+                                let end = exp.custom_template.chars().count();
+                                let range = state.cursor.char_range()
+                                    .map(|cursor| {
+                                        let (a, b) = (cursor.primary.index, cursor.secondary.index);
+                                        a.min(b)..a.max(b)
+                                    })
+                                    .unwrap_or(end..end);
+                                let start = range.start;
+                                exp.custom_template.delete_char_range(range);
+                                let inserted = exp.custom_template.insert_text(tok, start);
+                                state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+                                    egui::text::CCursor::new(start + inserted),
+                                )));
+                                state.store(ctx, template.response.id);
                                 changed = true;
                             }
                         }
@@ -2718,10 +2757,12 @@ impl Launcher {
 
                 ui.add_space(4.0);
                 ui.label(tr("Result"));
+                let source_id = modal_id.with("source");
                 egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
                     let mut source = exp.output.as_str();
                     ui.add(
                         egui::TextEdit::multiline(&mut source)
+                            .id(source_id)
                             .desired_rows(8)
                             .desired_width(ui.available_width()),
                     );
@@ -2730,13 +2771,21 @@ impl Launcher {
                     ui.label(tr("Preview"));
                     egui::ScrollArea::vertical().id_salt("mod_list_rendered_preview")
                         .max_height(110.0)
-                        .show(ui, |ui| super::rich_text::render(ui, &exp.output));
+                        .show(ui, |ui| exp.preview(ui));
                 }
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui.button(tr("Copy")).clicked() {
                         ctx.copy_text(exp.output.clone());
+                        if let Some(mut state) = egui::TextEdit::load_state(ctx, source_id) {
+                            let end = egui::text::CCursor::new(exp.output.chars().count());
+                            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::default(), end,
+                            )));
+                            state.store(ctx, source_id);
+                            ctx.memory_mut(|m| m.request_focus(source_id));
+                        }
                         self.flash = "Copied mod list to clipboard.".into();
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -3164,6 +3213,78 @@ fn capitalize_first(s: &str) -> String {
 mod tests {
     use super::*;
     use crate::instances::resources::scan_resources;
+
+    #[test]
+    fn mod_list_export_matches_qt_formats_preview_template_and_copy() -> Result<()> {
+        use crate::ui::shell_tests::{collect_all_texts, find_label_recursive};
+        let root = tempfile::tempdir()?;
+        let store = crate::instances::Store::new(root.path().into())?;
+        let instance = store.create("Mod List", "", "1.21.1", "default")?;
+        let mods = instance.game_dir().join("mods");
+        fs::create_dir_all(&mods)?;
+        fs::write(mods.join("test.jar"), b"fixture")?;
+        let mut entries = scan_resources(&mods, ResourceKind::Mods)?;
+        let entry = &mut entries[0];
+        entry.name = "Audit Mod".into();
+        entry.version = "1.0".into();
+        entry.homepage = "https://example.org".into();
+        entry.authors = vec!["Test Author".into()];
+        let mut dlg = ExportModListModal::new("Mod List".into(), entries);
+        assert!(!dlg.version && !dlg.authors && !dlg.url && !dlg.filename);
+        let html = "<html><body><ul>\n\t<li>Audit Mod</li>\n</ul></body></html>";
+        assert_eq!(dlg.output, html);
+        let ctx = Context::default();
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        launcher.editor_page_state.resource_page.export_dialog = Some(dlg);
+        let mut render = |events| ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 820.0))),
+            events, ..Default::default()
+        }, |ctx| launcher.render_resource_modals(ctx, &instance, true));
+        let _ = render(vec![]);
+        let out = render(vec![]);
+        let texts = collect_all_texts(&out);
+        assert!(texts.iter().any(|(t, _)| t == "Audit Mod"));
+        assert!(texts.iter().any(|(t, _)| t == example_template(ExportListFormat::Html)));
+        let pos = find_label_recursive(&out, "Copy")?;
+        let click = |pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        let _ = render(vec![egui::Event::PointerMoved(pos), click(true)]);
+        let out = render(vec![click(false)]);
+        assert!(out.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == html)));
+        let _ = render(vec![]);
+        let source = Id::new("export_mod_list_modal").with("source");
+        let selection = egui::TextEdit::load_state(&ctx, source).unwrap().cursor.char_range().unwrap();
+        assert_eq!(selection.secondary.index, 0);
+        assert_eq!(selection.primary.index, html.chars().count());
+        dlg = launcher.editor_page_state.resource_page.export_dialog.take().unwrap();
+        dlg.url = true;
+        dlg.version = true;
+        dlg.authors = true;
+        dlg.filename = true;
+        for (fmt, expected) in [
+            (ExportListFormat::Html, "<html><body><ul>\n\t<li><a href=\"https://example.org\">Audit Mod</a> [1.0] by Test Author (test.jar)</li>\n</ul></body></html>"),
+            (ExportListFormat::Markdown, r"- [Audit Mod](https://example.org) [1\.0] by Test Author (test\.jar)"),
+            (ExportListFormat::Plaintext, "Audit Mod (https://example.org) [1.0] by Test Author (test.jar)"),
+            (ExportListFormat::Csv, "Audit Mod,https://example.org,1.0,Test Author,test.jar"),
+        ] {
+            dlg.format = fmt;
+            dlg.refresh();
+            assert_eq!(dlg.output, expected);
+        }
+        dlg.format = ExportListFormat::Json;
+        dlg.refresh();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&dlg.output)?, serde_json::json!([{
+            "name":"Audit Mod", "authors":["Test Author"], "url":"https://example.org",
+            "version":"1.0", "filename":"test.jar"
+        }]));
+        dlg.format = ExportListFormat::Custom;
+        dlg.custom_template = "TEST:{name}{version}{filename}".into();
+        dlg.refresh();
+        assert_eq!(dlg.output.as_bytes(), b"TEST:Audit Mod1.0test.jar");
+        Ok(())
+    }
 
     #[test]
     fn mod_details_keep_a_fixed_height_and_the_actions_visible() -> Result<()> {

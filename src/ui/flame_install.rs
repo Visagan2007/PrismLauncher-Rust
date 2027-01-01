@@ -12,50 +12,10 @@ use crate::instances::{PreparedFlamePack, validate_flame_file};
 pub(super) struct FlameReview {
     pub pack: PreparedFlamePack,
     pub files: Vec<FlameResolvedFile>,
-    pub enabled_optional: BTreeSet<u32>,
-    pub untrusted: Vec<String>,
+    pub choices: super::modpack_install::FileReview<u32>,
 }
 
 impl FlameReview {
-    pub fn show(&mut self, ui: &mut Ui) -> (bool, bool) {
-        if !self.untrusted.is_empty() {
-            ui.label(tr("This pack contains files bundled in its overrides. Review these files before installing."));
-        }
-        egui::ScrollArea::vertical()
-            .max_height(240.0)
-            .show(ui, |ui| {
-                for path in &self.untrusted {
-                    ui.label(path);
-                }
-                let optional = self.files.iter().filter(|file| {
-                    self.pack
-                        .manifest
-                        .files
-                        .get(&file.file_id)
-                        .is_some_and(|entry| !entry.required)
-                });
-                for file in optional {
-                    let mut selected = self.enabled_optional.contains(&file.file_id);
-                    let path = format!("{}/{}", file.target_folder, file.file_name);
-                    if ui.checkbox(&mut selected, path).changed() {
-                        if selected {
-                            self.enabled_optional.insert(file.file_id);
-                        } else {
-                            self.enabled_optional.remove(&file.file_id);
-                        }
-                    }
-                }
-            });
-        let label = if self.untrusted.is_empty() {
-            "Continue"
-        } else {
-            "Trust and continue"
-        };
-        dialog_buttons(ui, |ui| {
-            (ui.button(label).clicked(), ui.button(tr("Cancel")).clicked())
-        })
-    }
-
     pub fn has_blocked_files(&self) -> bool {
         self.files.iter().any(|file| file.download_url.is_none())
     }
