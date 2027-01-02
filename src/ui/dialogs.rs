@@ -105,31 +105,19 @@ fn render_about_page(ui: &mut Ui, tab: AboutTab) {
                 ui.hyperlink_to(tr("Upstream Prism Launcher"), "https://prismlauncher.org/");
                 ui.hyperlink_to(tr("Upstream wiki"), WIKI);
                 ui.hyperlink_to(tr("Upstream news"), "https://prismlauncher.org/news/");
-                ui.hyperlink_to(tr("Upstream Discord"), "https://discord.gg/prismlauncher");
+                ui.hyperlink_to(tr("Upstream Discord"), "https://discord.gg/ArX2nafFz2");
             });
         }
-        AboutTab::Credits => {
-            ui.label(RichText::new(tr("Prism Launcher Contributors & Maintainers")).strong());
-            ui.label(tr("Sefa Eyeoglu (scrumplex), TheKodeToad, and all Prism Launcher contributors."));
-            ui.add_space(6.0);
-            ui.label(RichText::new(tr("MultiMC Contributors")).strong());
-            ui.label(tr("Petr Mrázek (peterix), flow86, and the MultiMC team."));
-            ui.add_space(6.0);
-            ui.label(RichText::new(tr("Prism Rust")).strong());
-            ui.hyperlink_to(tr("Prism Launcher (Rust) contributors"), format!("{PROJECT_REPOSITORY}/graphs/contributors"));
-            ui.label(tr("Includes work by Prism Launcher, PolyMC and MultiMC contributors."));
-            ui.label(tr("Interface powered by egui, eframe and Glow."));
-        }
+        AboutTab::Credits => super::about_credits::render(ui),
         AboutTab::License => {
             ui.label(RichText::new(tr("GNU General Public License v3.0 (GPL-3.0-only)")).strong());
             ui.label(tr("You may redistribute and modify this program under GPL-3.0-only. It is provided without warranty."));
             ui.hyperlink_to(tr("Source code and release downloads"), format!("{PROJECT_REPOSITORY}/releases"));
-            ui.collapsing("Full GPL license", |ui| {
-                ui.label(include_str!("../../LICENSE"));
-            });
-            ui.collapsing("Upstream licenses and artwork credits", |ui| {
-                ui.label(include_str!("../../UPSTREAM-NOTICES.md"));
-            });
+            ui.separator();
+            ui.add(egui::Label::new(include_str!("../../LICENSE")).wrap().selectable(true));
+            ui.separator();
+            ui.label(RichText::new(tr("Upstream licenses and artwork credits")).strong());
+            ui.add(egui::Label::new(include_str!("../../UPSTREAM-NOTICES.md")).wrap().selectable(true));
         }
     }
 }
@@ -180,6 +168,77 @@ impl CopyForm {
         }
     }
 
+    fn advanced_options(&mut self, ui: &mut Ui) {
+        use crate::instances::InstanceCopyMode;
+        let mut symbolic = matches!(self.mode, InstanceCopyMode::SymbolicLinks { .. });
+        let mut hard = matches!(self.mode, InstanceCopyMode::HardLinks { .. });
+        let mut clone = self.mode == InstanceCopyMode::Clone;
+        let (mut recursive, mut separate) = match self.mode {
+            InstanceCopyMode::SymbolicLinks { recursive, separate_saves } => (recursive, separate_saves),
+            InstanceCopyMode::HardLinks { separate_saves } => (true, separate_saves),
+            _ => (false, false),
+        };
+        ui.separator();
+        ui.vertical_centered(|ui| ui.label(tr("Advanced Copy Options")));
+        group_box(ui, "Symbolic and Hard Link Options", |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.vertical_centered(|ui| ui.label(tr("Links are supported on most filesystems except FAT")));
+            egui::Grid::new("copy-link-options")
+                .num_columns(2)
+                .spacing([20.0, 8.0])
+                .min_col_width((ui.available_width() - 20.0) * 0.5)
+                .show(ui, |ui| {
+                    ui.add_enabled(self.capabilities.symbolic && !hard && !clone,
+                        egui::Checkbox::new(&mut symbolic, tr("Use symbolic links")))
+                        .on_hover_text(tr("Use symbolic links instead of copying files."))
+                        .on_disabled_hover_text(if !self.capabilities.symbolic {
+                            tr("Symbolic links are unavailable on this filesystem.")
+                        } else { tr("Uncheck the selected copy method first.") });
+                    ui.add_enabled(symbolic, egui::Checkbox::new(&mut recursive, tr("Link files recursively")))
+                        .on_hover_text(tr("Link each resource individually instead of linking whole folders at once"));
+                    ui.end_row();
+                    ui.add_enabled(self.capabilities.hard && !symbolic && !clone,
+                        egui::Checkbox::new(&mut hard, tr("Use hard links")))
+                        .on_hover_text(tr("Use hard links instead of copying files."));
+                    if hard || !symbolic {
+                        recursive = hard;
+                    }
+                    if !hard && !symbolic {
+                        separate = false;
+                    }
+                    ui.add_enabled(hard || symbolic, egui::Checkbox::new(&mut separate, tr("Don't link saves")))
+                        .on_hover_text(tr("If Copy saves is selected, world save data will be copied instead of linked."));
+                    ui.end_row();
+                });
+            if self.capabilities.symbolic_permission_required && symbolic {
+                ui.label(tr("Windows may ask for administrator permission to create symbolic links."));
+            }
+            if (symbolic || hard) && self.copy_saves && !separate {
+                ui.label(tr("Both instances will share the same world saves."));
+            }
+        });
+        group_box(ui, "CoW (Copy-on-Write) Options", |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled(self.capabilities.clone && !symbolic && !hard,
+                    egui::Checkbox::new(&mut clone, tr("Clone instead of copying")))
+                    .on_hover_text(tr("Files cloned with reflinks take up no extra space until they are modified."));
+                if !self.capabilities.clone {
+                    ui.label(tr("Your filesystem and/or OS doesn't support reflinks"));
+                }
+            });
+        });
+        self.mode = if symbolic {
+            InstanceCopyMode::SymbolicLinks { recursive, separate_saves: separate }
+        } else if hard {
+            InstanceCopyMode::HardLinks { separate_saves: separate }
+        } else if clone {
+            InstanceCopyMode::Clone
+        } else {
+            InstanceCopyMode::Copy
+        };
+    }
+
     pub(super) fn copy_options(&mut self) -> [(&mut bool, &'static str); 8] {
         [
             (&mut self.keep_playtime, "Keep play time"),
@@ -196,6 +255,7 @@ impl CopyForm {
 
 pub(super) enum MessageContinuation {
     None,
+    ReturnToAbout(AboutTab),
     ResumeAfterSettings,
     DeleteInstance(Instance),
     PermanentlyDeleteInstance(Instance),
@@ -408,7 +468,7 @@ impl Launcher {
         }
         #[cfg(not(target_os = "macos"))]
         if !ctx.wants_keyboard_input() {
-            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
+            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) && self.enabled(Action::Restore) {
                 self.act(ctx, Action::Restore);
                 return;
             }
@@ -417,7 +477,7 @@ impl Launcher {
                 return;
             }
             if ctx.input_mut(|input| {
-                input.consume_key(egui::Modifiers::COMMAND, egui::Key::W)
+                input.consume_key(egui::Modifiers::COMMAND, if cfg!(windows) { egui::Key::F4 } else { egui::Key::W })
                     || cfg!(target_os = "linux") && input.consume_key(egui::Modifiers::COMMAND, egui::Key::Q)
             }) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -518,6 +578,7 @@ impl Launcher {
                             self.restore_settings_backup(ctx);
                             self.resume_after_settings(ctx);
                         }
+                        Dialog::UpdateAvailable(update) if update.selection_mode => self.no_release_selected(),
                         Dialog::Demo(..) => self.resume_edit_instance(),
                         Dialog::ProfileSetup(state) => {
                             if state.submitting {
@@ -700,7 +761,15 @@ impl Launcher {
             }
             Dialog::Settings(page) => self.settings(ui, page, body_height),
             Dialog::Edit(instance, page, notes) => {
-                self.edit(ui, instance, page, notes, body_height)
+                let enabled = ui.is_enabled();
+                if self.editor_page_state.worlds_page.data_packs_open() {
+                    ui.disable();
+                }
+                let keep = self.edit(ui, instance, page, notes, body_height);
+                if keep {
+                    self.render_world_datapacks_modal(ui.ctx(), instance, enabled);
+                }
+                keep
             }
             Dialog::GroupIcon(group, draft) => match self.show_icon_picker(ui, draft, body_height) {
                 Some(true) => !self.save_group_icon(group, draft.picker.selected()),
@@ -791,7 +860,24 @@ impl Launcher {
                 });
                 ui.add_space(footer_gap);
                 !ui.allocate_ui_with_layout(vec2(width, footer_height), Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_sized([78.0, footer_height], egui::Button::new(tr("Close"))).clicked()
+                    let close = ui.add_sized([78.0, footer_height], egui::Button::new(tr("Close"))).clicked();
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        if ui.add_sized([86.0, footer_height], egui::Button::new(tr("About Qt"))).clicked() {
+                            use super::message_box::MessageSegment;
+                            let spec = MessageBoxSpec::information("about_qt", "About Qt", "")
+                                .with_segments([
+                                    MessageSegment::Text(
+                                        "Qt 6.11.2\n\nThe Windows build of upstream Prism Launcher 12.0.0 uses Qt, a cross-platform application framework.\n\nPrism Launcher (Rust) uses egui, eframe and Glow.\n\n".into(),
+                                    ),
+                                    MessageSegment::Link {
+                                        label: "About Qt".into(),
+                                        url: "https://www.qt.io/".into(),
+                                    },
+                                ]);
+                            self.open_message_box(spec, MessageContinuation::ReturnToAbout(*tab));
+                        }
+                    });
+                    close
                 }).inner
             }
             Dialog::Skins(state) => {
@@ -1130,6 +1216,7 @@ impl Launcher {
             instance.clone_from(current);
         }
         let (label, id, wide) = match &dialog {
+            Dialog::UpdateAvailable(update) if update.selection_mode => ("Select Release to Install".into(), "release-picker", true),
             Dialog::UpdateAvailable(_) => ("Update Available".into(), "update-available", true),
             Dialog::New(_) => ("New Instance".into(), "new-instance", true),
             Dialog::Settings(_) => ("Settings".into(), "settings", true),
@@ -1156,7 +1243,7 @@ impl Launcher {
             Dialog::ChooseLaunchAccount(..) => ("Select Account".into(), "launch-account", false),
             Dialog::ProfileSetup(..) => ("Choose Minecraft name".into(), "profile-setup", false),
             Dialog::RenameGroup { .. } => ("Rename group".into(), "rename-group", false),
-            Dialog::About(_) => (format!("About {APP_DISPLAY_NAME}"), "about", false),
+            Dialog::About(_) => (tr_args("About %1", &[APP_DISPLAY_NAME]), "about", false),
             Dialog::News { .. } => ("News".into(), "launcher-news", true),
             Dialog::LauncherLogs(_) => ("View Launcher Logs".into(), "launcher-logs", true),
             Dialog::Skins(_) => ("Skin Upload".into(), "skin-manage", true),
@@ -1177,7 +1264,7 @@ impl Launcher {
             Dialog::ChangeGroup { .. } => change_group_dialog_widths(ctx).0,
             Dialog::UpdateAvailable(_) => 604.0,
             Dialog::GroupIcon(..) | Dialog::InstanceIcon(..) => 636.0,
-            Dialog::Copy(_) => 535.0,
+            Dialog::Copy(_) => 402.0,
             Dialog::ImportResource(_) => 535.0,
             Dialog::Shortcut(..) => 410.0,
             Dialog::New(_) => 730.0,
@@ -1192,9 +1279,10 @@ impl Launcher {
             _ => 360.0,
         };
         let target_body_height = match &dialog {
+            Dialog::UpdateAvailable(update) if update.selection_mode => 460.0,
             Dialog::UpdateAvailable(_) => 300.0,
             Dialog::GroupIcon(..) | Dialog::InstanceIcon(..) => 475.0,
-            Dialog::Copy(_) => 452.0,
+            Dialog::Copy(_) => 555.0,
             Dialog::ImportResource(_) => 340.0,
             Dialog::Shortcut(..) => 290.0,
             Dialog::New(_) => 604.0,
@@ -1212,6 +1300,7 @@ impl Launcher {
         let mut escape_requested = false;
         let mut error_shown = false;
 
+        let child_picker = matches!(dialog, Dialog::Copy(_) | Dialog::Shortcut(..) | Dialog::New(_)) && dialog.is_picking_icon();
         let overlay_disabled = background_disabled
             || self.error.is_some()
             || self.msa_login.is_some()
@@ -1239,6 +1328,7 @@ impl Launcher {
             };
             let inner_size = match &dialog {
                 Dialog::About(_) => [573.0, 600.0],
+                Dialog::UpdateAvailable(update) if update.selection_mode => [636.0, 510.0],
                 Dialog::UpdateAvailable(_) => [636.0, 352.0],
                 Dialog::New(_) => {
                     let max_h = ctx
@@ -1347,10 +1437,12 @@ impl Launcher {
                 }
                 let gone = matches!(&dialog, Dialog::Edit(instance, _, _) if !instance.path.is_dir());
                 let close_requested = vp_ctx.input(|i| i.viewport().close_requested());
+                let data_packs_open = matches!(&dialog, Dialog::Edit(..))
+                    && self.editor_page_state.worlds_page.data_packs_open();
                 if gone {
                     keep_open = false;
                 } else if close_requested {
-                    keep_open = if (!allow_error_host && native_editor.is_none())
+                    keep_open = if data_packs_open || (!allow_error_host && native_editor.is_none())
                         || background_disabled
                         || self.has_unfinished_progress()
                     {
@@ -1370,6 +1462,7 @@ impl Launcher {
                 if keep_open
                     && !close_requested
                     && !panel_disabled
+                    && !data_packs_open
                     && !(matches!(&dialog, Dialog::Edit(_, EditPage::Screenshots, _))
                         && self.editor_page_state.screenshots_page.has_inline_rename())
                     && !vp_ctx.memory(|memory| memory.any_popup_open() || memory.top_modal_layer().is_some())
@@ -1379,6 +1472,10 @@ impl Launcher {
                     && !dialog.cancel_nested_icon_picker()
                 {
                     match &mut dialog {
+                        Dialog::UpdateAvailable(update) if update.selection_mode => {
+                            self.no_release_selected();
+                            keep_open = false;
+                        }
                         Dialog::Export(form) if form.is_working() => {}
                         Dialog::Copy(form) if form.working => {}
                         Dialog::Edit(instance, _, notes) => {
@@ -1447,7 +1544,7 @@ impl Launcher {
                             .inner_margin(panel_margin),
                     )
                     .show(vp_ctx, |ui| {
-                        if panel_disabled {
+                        if panel_disabled || child_picker {
                             ui.disable();
                         }
                         let is_multipane = matches!(
@@ -1538,21 +1635,21 @@ impl Launcher {
                 .inner_margin(modal_margin);
             let modal_area = egui::Modal::default_area(Id::new(id))
                 .constrain(true)
-                .interactable(!overlay_disabled);
+                .interactable(!overlay_disabled && !child_picker);
             let modal = show_modal_with_enabled(
                 ctx,
                 Id::new(id),
                 modal_area,
                 Some(backdrop),
                 Some(modal_frame),
-                !overlay_disabled,
+                !overlay_disabled && !child_picker,
                 |ui| {
                     ui.set_width(width);
                     ui.set_max_width(width);
                     if matches!(dialog, Dialog::About(_) | Dialog::News { .. }) {
                         ui.set_height(body_height);
                     }
-                    if overlay_disabled {
+                    if overlay_disabled || child_picker {
                         ui.disable();
                     }
                     if change_group || matches!(dialog, Dialog::RenameGroup { .. }) {
@@ -1561,6 +1658,7 @@ impl Launcher {
                     let is_multipane = matches!(
                         dialog,
                         Dialog::Edit(..)
+                            | Dialog::LauncherLogs(..)
                             | Dialog::News { .. }
                             | Dialog::Settings(..)
                             | Dialog::New(..)
@@ -1588,9 +1686,21 @@ impl Launcher {
                 });
 
             escape_requested =
-                keep_open && !overlay_disabled && dialog_escape(ctx, &modal);
+                keep_open && !overlay_disabled && !child_picker && dialog_escape(ctx, &modal);
         }
 
+        if keep_open && child_picker {
+            match &mut dialog {
+                Dialog::New(form) => {
+                    if self.draft_icon_dialog(ctx, &mut form.icon_picker, &mut form.icon, detach_dialog, overlay_disabled) {
+                        form.icon_customized = true;
+                    }
+                }
+                Dialog::Copy(form) => { self.draft_icon_dialog(ctx, &mut form.icon_picker, &mut form.icon, detach_dialog, overlay_disabled); }
+                Dialog::Shortcut(_, form) => { self.draft_icon_dialog(ctx, &mut form.icon_picker, &mut form.icon, detach_dialog, overlay_disabled); }
+                _ => {}
+            }
+        }
         if keep_open && self.dialog.is_none() {
             self.dialog = Some(dialog);
             if escape_requested {
@@ -1737,6 +1847,10 @@ impl Launcher {
             return true;
         }
         match dialog {
+            Dialog::UpdateAvailable(update) if update.selection_mode => {
+                self.no_release_selected();
+                false
+            }
             Dialog::Export(form) if form.is_working() => true,
             Dialog::Copy(form) if form.working => true,
             Dialog::Edit(instance, _, notes) => !self.finish_edit_instance_close(instance, notes),
@@ -1897,6 +2011,7 @@ impl Launcher {
     ) {
         match continuation {
             MessageContinuation::None => {}
+            MessageContinuation::ReturnToAbout(tab) => self.dialog = Some(Dialog::About(tab)),
             MessageContinuation::OpenUpdateRelease(url) => {
                 if result == MessageBoxResult::Triggered("open-releases") {
                     ctx.open_url(egui::OpenUrl::new_tab(url));
@@ -2320,16 +2435,6 @@ impl Launcher {
     }
 
     pub(super) fn copy_dialog(&mut self, ui: &mut Ui, form: &mut CopyForm, body_height: f32) -> bool {
-        if let Some(draft) = &mut form.icon_picker {
-            if let Some(accepted) = self.show_icon_picker(ui, draft, body_height) {
-                if accepted {
-                    form.icon = draft.picker.selected().to_owned();
-                }
-                form.icon_picker = None;
-            }
-            return true;
-        }
-
         if form.working {
             ui.disable();
         }
@@ -2390,45 +2495,7 @@ impl Launcher {
                         }
                     });
             });
-            use crate::instances::InstanceCopyMode;
-            group_box(ui, "Copy method", |ui| {
-                if ui.radio(form.mode == InstanceCopyMode::Copy, tr("Copy files")).clicked() {
-                    form.mode = InstanceCopyMode::Copy;
-                }
-                let symbolic = matches!(form.mode, InstanceCopyMode::SymbolicLinks { .. });
-                let response = ui.add_enabled(form.capabilities.symbolic,
-                    egui::RadioButton::new(symbolic, "Use symbolic links"));
-                if response.clicked() {
-                    form.mode = InstanceCopyMode::SymbolicLinks { recursive: true, separate_saves: true };
-                }
-                if form.capabilities.symbolic_permission_required {
-                    ui.label(tr("Windows may ask for administrator permission to create symbolic links."));
-                } else if !form.capabilities.symbolic {
-                    response.on_disabled_hover_text(tr("Symbolic links are unavailable on this filesystem."));
-                }
-                if ui.add_enabled(form.capabilities.hard,
-                    egui::RadioButton::new(matches!(form.mode, InstanceCopyMode::HardLinks { .. }), "Use hard links"))
-                    .on_disabled_hover_text(tr("Hard links are unavailable on this filesystem.")).clicked()
-                {
-                    form.mode = InstanceCopyMode::HardLinks { separate_saves: true };
-                }
-                if ui.add_enabled(form.capabilities.clone,
-                    egui::RadioButton::new(form.mode == InstanceCopyMode::Clone, "Copy-on-write clone"))
-                    .on_disabled_hover_text(tr("Copy-on-write cloning is unavailable on this filesystem.")).clicked()
-                {
-                    form.mode = InstanceCopyMode::Clone;
-                }
-                match &mut form.mode {
-                    InstanceCopyMode::SymbolicLinks { recursive, separate_saves } => {
-                        ui.checkbox(recursive, tr("Link recursively"));
-                        ui.add_enabled(form.copy_saves, egui::Checkbox::new(separate_saves, "Keep saves separate"));
-                    }
-                    InstanceCopyMode::HardLinks { separate_saves } => {
-                        ui.add_enabled(form.copy_saves, egui::Checkbox::new(separate_saves, "Keep saves separate"));
-                    }
-                    _ => {}
-                }
-            });
+            form.advanced_options(ui);
             group_enter || pressed_enter(ui, &name)
         });
 
@@ -2439,9 +2506,10 @@ impl Launcher {
                 let ok = ui.add_enabled(ready, egui::Button::new(tr("OK"))).clicked();
                 (ok, ui.button(tr("Cancel")).clicked(), ui.button(tr("Help")).clicked())
             } else {
-                let help = ui.button(tr("Help")).clicked();
-                let cancel = ui.button(tr("Cancel")).clicked();
-                (ui.add_enabled(ready, egui::Button::new(tr("OK"))).clicked(), cancel, help)
+                let button = |label: &str| egui::Button::new(tr(label).into_owned()).min_size(vec2(78.0, 23.0));
+                let help = ui.add(button("Help")).clicked();
+                let cancel = ui.add(button("Cancel")).clicked();
+                (ui.add_enabled(ready, button("OK")).clicked(), cancel, help)
             }
         });
         if form.working {
@@ -2480,36 +2548,34 @@ impl Launcher {
         progress.set_abortable(true, true);
         let cancel_flag = progress.cancelled_arc();
         let worker_progress = Arc::clone(&progress);
-        let (tx, worker_ctx, root) = (
+        let (tx, worker_ctx, store) = (
             self.tx.clone(),
             ui.ctx().clone(),
-            self.store.root.clone(),
+            self.store.clone(),
         );
         if let Err(error) = thread::Builder::new()
             .name("instance-copy".into())
             .spawn(move || {
                 let result = run_guarded(|| {
-                    Store::new(root).and_then(|store| {
-                        store.copy_with_options_with_progress(
-                            &instance,
-                            &name,
-                            crate::instances::InstanceCopyOptions {
-                                mode,
-                                group: &group,
-                                icon: &icon,
-                                keep_playtime,
-                                copy_game_options,
-                                copy_saves,
-                                copy_resource_packs,
-                                copy_shader_packs,
-                                copy_servers,
-                                copy_mods,
-                                copy_screenshots,
-                            },
-                            Some(&worker_progress),
-                            &cancel_flag,
-                        )
-                    })
+                    store.copy_with_options_with_progress(
+                        &instance,
+                        &name,
+                        crate::instances::InstanceCopyOptions {
+                            mode,
+                            group: &group,
+                            icon: &icon,
+                            keep_playtime,
+                            copy_game_options,
+                            copy_saves,
+                            copy_resource_packs,
+                            copy_shader_packs,
+                            copy_servers,
+                            copy_mods,
+                            copy_screenshots,
+                        },
+                        Some(&worker_progress),
+                        &cancel_flag,
+                    )
                 });
                 let _ = tx.send(Event::InstanceCopied(result));
                 worker_ctx.request_repaint();
@@ -2547,7 +2613,10 @@ impl Launcher {
             Err(_) if aborted => {
                 self.flash = "Instance copy cancelled.".into();
             }
-            Err(error) => self.show_error(error),
+            Err(error) => {
+                log::warn!("Instance folder copy failed: {error:#}");
+                self.show_error(error.context("Instance folder copy failed."));
+            }
         }
     }
 
@@ -2556,25 +2625,20 @@ impl Launcher {
         ui: &mut Ui,
         instance: &Instance,
         form: &mut ShortcutDraft,
-        height: f32,
+        _height: f32,
     ) -> bool {
-        if let Some(picker) = &mut form.icon_picker {
-            if let Some(accepted) = self.show_icon_picker(ui, picker, height) {
-                if accepted {
-                    form.icon = picker.picker.selected().to_owned();
-                }
-                form.icon_picker = None;
-            }
-            return true;
-        }
-
         let (supported, checking) = if form.has_worlds() {
             self.world_join_capability(ui, &instance)
         } else {
             (false, false)
         };
 
-        match form.show(ui, &instance.name, &self.accounts, supported, checking, |ui, key| {
+        let skins_dir = self.configured_folder(&self.preferences.skins_folder, "skins");
+        let faces: Vec<_> = self.accounts.iter().map(|account| {
+            self.artwork.account_face(ui.ctx(), &skins_dir, account)
+                .or_else(|| self.artwork.glyphs.get("steve").map(|icon| icon.id()))
+        }).collect();
+        match form.show(ui, &instance.name, &self.accounts, &faces, supported, checking, |ui, key| {
             self.artwork.instance_icon(ui, &self.store.root, key, 80.0);
         }) {
             ShortcutDialogAction::KeepOpen => true,
@@ -2624,7 +2688,7 @@ impl Launcher {
             Ok(()) => MessageBoxSpec::information(
                 "shortcut-created",
                 "Create Shortcut",
-                "Shortcut created successfully!",
+                request.success_message(),
             ),
             Err(error) => MessageBoxSpec::warning(
                 "shortcut-registration",
@@ -2771,6 +2835,63 @@ impl Launcher {
         self.open_message_box(spec, MessageContinuation::ProfilerLaunch { instance_id, prompt });
     }
 
+    fn draft_icon_dialog(
+        &mut self,
+        ctx: &Context,
+        picker: &mut Option<IconPickerDraft>,
+        icon: &mut String,
+        detached: bool,
+        disabled: bool,
+    ) -> bool {
+        let Some(draft) = picker.as_mut() else { return false };
+        let mut result = None;
+        if detached && !ctx.embed_viewports() {
+            let id = egui::ViewportId::from_hash_of("draft-icon-picker");
+            let builder = egui::ViewportBuilder::default()
+                .with_title(message_viewport_title("Pick icon"))
+                .with_inner_size([668.0, 501.0])
+                .with_min_inner_size([420.0, 260.0]);
+            ctx.show_viewport_immediate(id, builder, |child, _| {
+                let close = child.input(|i| i.viewport().close_requested());
+                if disabled && close {
+                    child.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+                if !disabled && (close || (!child.memory(|m| m.any_popup_open())
+                    && child.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))))
+                {
+                    result = Some(false);
+                    return;
+                }
+                egui::CentralPanel::default().show(child, |ui| {
+                    if disabled { ui.disable(); }
+                    result = self.show_icon_picker(ui, draft, ui.available_height());
+                });
+            });
+        } else {
+            let id = Id::new("draft-icon-picker");
+            let modal = show_modal_with_enabled(ctx, id, egui::Modal::default_area(id),
+                None, None, !disabled, |ui| {
+                    let size = ctx.screen_rect().size();
+                    ui.set_width((size.x - 44.0).clamp(200.0, 636.0));
+                    ui.heading(tr("Pick icon"));
+                    self.show_icon_picker(ui, draft, (size.y - 80.0).clamp(125.0, 475.0))
+                });
+            if !disabled {
+                ctx.move_to_top(modal.response.layer_id);
+            }
+            result = if !disabled && dialog_escape(ctx, &modal) { Some(false) } else { modal.inner };
+        }
+        if !disabled && let Some(accept) = result {
+            if accept {
+                *icon = draft.picker.selected().to_owned();
+            }
+            *picker = None;
+            ctx.request_repaint();
+            return accept;
+        }
+        false
+    }
+
     pub(super) fn open_icon_picker(&mut self, key: &str) -> Option<IconPickerDraft> {
         let folder = self.configured_folder(&self.preferences.icons_folder, "icons");
         match IconLibrary::read(folder) {
@@ -2850,7 +2971,7 @@ impl Launcher {
                     Ok(()) => {
                         self.refresh_icon_picker(draft);
                         if !draft.entries.iter().any(|entry| entry.key == draft.picker.selected()) {
-                            draft.picker.select(String::new());
+                            draft.picker.selection_removed();
                         }
                     }
                     Err(error) => self.show_error(error.context("Removing icon")),
@@ -2885,4 +3006,136 @@ impl Launcher {
         }
     }
 
+}
+
+#[test]
+fn linked_copy_submits_in_the_selected_store_and_keeps_saves_independent() -> anyhow::Result<()> {
+    use crate::instances::InstanceCopyMode;
+    use super::shell_tests::find_label_recursive;
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().join("custom-instances");
+    let store = Store::with_instance_dirs(dir.path().join("launcher"), base.clone(), &[])?;
+    let source = store.create("Source", "", "1.21.1", "default")?;
+    for sub in ["mods/sub", "saves/Sample"] {
+        std::fs::create_dir_all(source.game_dir().join(sub))?;
+    }
+    let save = "saves/Sample/level.dat";
+    let jar = "mods/sub/probe.jar";
+    std::fs::write(source.game_dir().join(save), "world")?;
+    std::fs::write(source.game_dir().join(jar), "probe")?;
+    let ctx = egui::Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    for (name, mode) in [
+        ("Hard", InstanceCopyMode::HardLinks { separate_saves: true }),
+        ("Symbolic", InstanceCopyMode::SymbolicLinks { recursive: true, separate_saves: true }),
+    ] {
+        let mut form = CopyForm::new(source.clone());
+        let symbolic = matches!(mode, InstanceCopyMode::SymbolicLinks { .. });
+        if symbolic && (!form.capabilities.symbolic || form.capabilities.symbolic_permission_required) {
+            eprintln!("Skipping native symlink creation without normal user privileges");
+            continue;
+        }
+        if !symbolic && !form.capabilities.hard {
+            continue;
+        }
+        form.name = name.into();
+        form.mode = mode;
+        launcher.dialog = Some(Dialog::Copy(form));
+        let frame = |launcher: &mut Launcher, events| ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(575.0, 648.0))),
+            events, ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let Some(Dialog::Copy(mut form)) = launcher.dialog.take() else { panic!("copy closed") };
+                let h = ui.available_height();
+                assert!(launcher.copy_dialog(ui, &mut form, h));
+                launcher.dialog = Some(Dialog::Copy(form));
+            });
+        });
+        frame(&mut launcher, vec![]);
+        let output = frame(&mut launcher, vec![]);
+        for label in ["Use hard links", "Use symbolic links", "Link files recursively", "Don't link saves"] {
+            assert!(output.shapes.iter().any(|item| matches!(&item.shape,
+                egui::Shape::Text(t) if t.galley.job.text == label && item.clip_rect.contains_rect(t.visual_bounding_rect())
+            )), "Missing or clipped {label}");
+        }
+        let pos = find_label_recursive(&output, "OK")?;
+        for pressed in [true, false] {
+            frame(&mut launcher, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert!(launcher.active_progress.is_some());
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while launcher.active_progress.is_some() && Instant::now() < deadline {
+            launcher.events(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(launcher.error.is_none() && launcher.dialog.is_none(), "{:?}", launcher.error);
+        let copied = launcher.selected_instance().unwrap();
+        assert_eq!(copied.name, name);
+        assert_eq!(copied.path.parent(), Some(base.canonicalize()?.as_path()));
+        let game = copied.game_dir();
+        assert_eq!(game.join(jar).is_symlink(), symbolic);
+        std::fs::write(game.join(jar), name)?;
+        assert_eq!(std::fs::read_to_string(source.game_dir().join(jar))?, name);
+        std::fs::write(game.join(save), name)?;
+        assert_eq!(std::fs::read_to_string(source.game_dir().join(save))?, "world");
+    }
+    let mut form = CopyForm::new(source);
+    form.working = true;
+    launcher.dialog = Some(Dialog::Copy(form));
+    launcher.finish_instance_copy(Err(anyhow::anyhow!("Function not implemented")));
+    assert!(launcher.error.as_deref().unwrap().starts_with("Instance folder copy failed."));
+    assert!(matches!(launcher.dialog, Some(Dialog::Copy(ref form)) if !form.working));
+    Ok(())
+}
+
+#[test]
+fn copy_method_checkboxes_match_link_and_clone_defaults() -> anyhow::Result<()> {
+    use crate::instances::{CopyCapabilities, InstanceCopyMode::*};
+    let dir = tempfile::tempdir()?;
+    let store = crate::instances::Store::new(dir.path().to_owned())?;
+    let mut form = CopyForm::new(store.create("Copy", "", "1.21.1", "default")?);
+    form.capabilities = CopyCapabilities { symbolic: true, hard: true, ..Default::default() };
+    let ctx = Context::default();
+    let frame = |form: &mut CopyForm, events| {
+        ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(480.0);
+                form.advanced_options(ui);
+            });
+        })
+    };
+    let click = |form: &mut CopyForm, label| -> anyhow::Result<()> {
+        let output = frame(form, vec![]);
+        let pos = super::shell_tests::find_label_recursive(&output, label)?;
+        for pressed in [true, false] {
+            frame(form, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default()
+            }]);
+        }
+        Ok(())
+    };
+    click(&mut form, "Clone instead of copying")?;
+    assert_eq!(form.mode, Copy);
+    click(&mut form, "Use hard links")?;
+    assert_eq!(form.mode, HardLinks { separate_saves: false });
+    click(&mut form, "Use symbolic links")?;
+    assert_eq!(form.mode, HardLinks { separate_saves: false });
+    click(&mut form, "Don't link saves")?;
+    assert_eq!(form.mode, HardLinks { separate_saves: true });
+    click(&mut form, "Use hard links")?;
+    assert_eq!(form.mode, Copy);
+    click(&mut form, "Use symbolic links")?;
+    assert_eq!(form.mode, SymbolicLinks { recursive: false, separate_saves: false });
+    click(&mut form, "Link files recursively")?;
+    click(&mut form, "Don't link saves")?;
+    assert_eq!(form.mode, SymbolicLinks { recursive: true, separate_saves: true });
+    click(&mut form, "Use symbolic links")?;
+    form.capabilities.clone = true;
+    click(&mut form, "Clone instead of copying")?;
+    click(&mut form, "Use hard links")?;
+    assert_eq!(form.mode, Clone);
+    Ok(())
 }

@@ -673,19 +673,21 @@ impl Launcher {
             stage: InstallStage::Downloading,
         });
         let client = self.curseforge_client();
+        let fallback = self.preferences.fallback_mr_blocked_mods;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         thread::spawn(move || {
             let result = super::run_guarded(|| {
                 let manifest = ftb::fetch_manifest(pack.id, release.id)?;
                 anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
                 let references = ftb_curseforge_references(&manifest)?;
-                let resolved = if references.is_empty() {
+                let mut resolved = if references.is_empty() {
                     Vec::new()
                 } else {
                     client?
                         .resolve_pack_files(&references)
                         .context("Resolve CurseForge files for FTB")?
                 };
+                curseforge::resolve_modrinth_fallback(&mut resolved, fallback, &cancelled);
                 Ok(PreparedArchive::Ftb(Box::new(FtbInstall {
                     pack,
                     release,
@@ -1360,11 +1362,13 @@ impl Launcher {
             return;
         }
         let client = self.curseforge_client();
+        let fallback = self.preferences.fallback_mr_blocked_mods;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         thread::spawn(move || {
             let result = super::run_guarded(|| {
                 let files = pack.manifest.files.values().cloned().collect::<Vec<_>>();
-                let resolved = client?.resolve_pack_files(&files)?;
+                let mut resolved = client?.resolve_pack_files(&files)?;
+                curseforge::resolve_modrinth_fallback(&mut resolved, fallback, &cancelled);
                 anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
                 Ok((pack, resolved))
             });
@@ -1426,7 +1430,11 @@ impl Launcher {
     fn manual_acquisition(&self, files: &[FlameResolvedFile]) -> FlameManual {
         let mods = self.configured_folder(&self.preferences.mods_folder, "mods");
         let downloads = self.configured_folder(&self.preferences.downloads_folder, "downloads");
-        FlameManual::new(files, mods, downloads)
+        let mut manual = FlameManual::new(files, mods, downloads);
+        if self.preferences.downloads_dir_watch_recursive {
+            manual.watch_downloads_recursively();
+        }
+        manual
     }
 
     fn continue_curseforge(&mut self, ctx: &Context, mut job: PackInstall, review: FlameReview) {
@@ -1524,7 +1532,7 @@ impl Launcher {
         });
     }
 
-    pub(super) fn finish_modpack_install(&mut self, result: Result<Instance>) {
+    pub(super) fn finish_modpack_install(&mut self, ctx: &Context, result: Result<Instance>) {
         let Some(job) = self.modpack_install.take() else {
             return;
         };
@@ -1562,6 +1570,7 @@ impl Launcher {
                     );
                 } else {
                     self.flash = format!("Added {}.", instance.name);
+                    self.download_created_instance(ctx, &instance);
                     self.show_instance_template_warning(job.target.template.as_ref());
                 }
             }
@@ -1777,10 +1786,11 @@ impl Launcher {
                 _ => job.target.name.as_str(),
             };
             let title = super::message_viewport_title(raw_title);
+            let blocked = matches!(job.stage, InstallStage::AcquiringCurseForge(..) | InstallStage::AcquiringFtb(..));
             let mut builder = egui::ViewportBuilder::default()
                 .with_title(&title)
-                .with_inner_size([520.0, 420.0])
-                .with_min_inner_size([380.0, 260.0])
+                .with_inner_size(if blocked { [800.0, 500.0] } else { [520.0, 420.0] })
+                .with_min_inner_size(if blocked { [700.0, 350.0] } else { [380.0, 260.0] })
                 .with_resizable(true);
             if let Some(icon) = app_icon {
                 builder = builder.with_icon(icon);
@@ -1856,7 +1866,8 @@ impl Launcher {
                     if disabled {
                         ui.disable();
                     }
-                    ui.set_width((ctx.screen_rect().width() - 56.0).clamp(150.0, 440.0));
+                    let blocked = matches!(job.stage, InstallStage::AcquiringCurseForge(..) | InstallStage::AcquiringFtb(..));
+                    ui.set_width((ctx.screen_rect().width() - 56.0).clamp(150.0, if blocked { 768.0 } else { 440.0 }));
                     show_interactive_modpack_contents(
                         ui,
                         &job.target.name,
@@ -1948,7 +1959,7 @@ impl Launcher {
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
         thread::spawn(move || {
             let result = super::run_guarded(|| {
-                let download = archive_input::download_named_remote_with_progress(&url, &cancelled, Some(&progress))?;
+                let download = archive_input::download_import_with_retry(&url, &cancelled, &progress)?;
                 anyhow::ensure!(
                     !cancelled.load(Ordering::Relaxed) && !progress.is_cancelled(),
                     "Cancelled"

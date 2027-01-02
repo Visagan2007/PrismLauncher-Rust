@@ -395,13 +395,15 @@ fn show_details(ui: &mut Ui, request: &Request<TechnicPackDetails>) -> bool {
             false
         }
         Request::Ready(details) => {
-            if let Some(website) = &details.website {
-                ui.hyperlink_to(&details.name, website.as_str());
-            } else {
-                ui.strong(&details.name);
-            }
             if !details.author.is_empty() {
-                ui.label(tr_args("by %1", &[&details.author]));
+                let byline = tr_args("by %1", &[&details.author]);
+                if let Some(url) = super::browser_ui::safe_http_url(details.website.as_ref().map(|url| url.as_str())) {
+                    ui.hyperlink_to(byline, url);
+                } else {
+                    ui.label(byline);
+                }
+            } else if let Some(url) = super::browser_ui::safe_http_url(details.website.as_ref().map(|url| url.as_str())) {
+                ui.hyperlink_to(tr("Website"), url);
             }
             if !details.description.is_empty() {
                 ui.separator();

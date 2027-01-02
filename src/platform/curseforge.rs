@@ -356,6 +356,10 @@ struct FlameHash {
 
 impl FlameFileMetadata {
     fn resolve(&self, project: &FlameSearchItem) -> Result<FlameResolvedFile> {
+        self.resolve_for(project, false)
+    }
+
+    fn resolve_for(&self, project: &FlameSearchItem, pinned_pack_file: bool) -> Result<FlameResolvedFile> {
         ensure!(
             self.mod_id == project.id,
             "CurseForge returned project {} for a file belonging to project {}",
@@ -369,7 +373,12 @@ impl FlameFileMetadata {
         );
         let download_url = if project.allow_mod_distribution == Some(false)
             || self.is_available == Some(false)
-            || project.is_available == Some(false)
+            // A delisted project can still have distributable historical files
+            // pinned in a manifest. Require affirmative file and distribution
+            // flags in that case, and only use the URL supplied by the API.
+            || (project.is_available == Some(false)
+                && !(pinned_pack_file && self.is_available == Some(true)
+                    && project.allow_mod_distribution == Some(true)))
         {
             None
         } else {
@@ -878,7 +887,7 @@ impl CurseForgeClient {
     }
 
     pub fn resolve_pack_files(&self, files: &[FlameFileRef]) -> Result<Vec<FlameResolvedFile>> {
-        self.resolve_files(files, FlameFileMetadata::resolve)
+        self.resolve_files(files, |file, project| file.resolve_for(project, true))
     }
 
     pub(crate) fn resolve_installed_versions(&self, files: &[FlameFileRef]) -> Result<Vec<FlameVersion>> {
@@ -999,6 +1008,34 @@ impl<W: Write, F: FnMut(u64, u64)> Write for FlameVerifyWriter<W, F> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
+    }
+}
+
+/// Match blocked files only. Keep the CurseForge name, length, and hashes for final verification.
+pub(crate) fn resolve_modrinth_fallback(files: &mut [FlameResolvedFile], enabled: bool, cancelled: &AtomicBool) {
+    if !enabled || cancelled.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut hashes: Vec<_> = files.iter()
+        .filter(|file| file.download_url.is_none() && verify_hash_metadata(file).is_ok())
+        .filter_map(|file| file.sha1.as_ref().map(|hash| hash.to_ascii_lowercase()))
+        .collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    for batch in hashes.chunks(100) {
+        if cancelled.load(Ordering::Relaxed) { return; }
+        let Ok(matches) = crate::modrinth::find_curseforge_alternatives(batch, cancelled) else {
+            // A failed optional lookup must still lead to the manual download dialog.
+            continue;
+        };
+        for file in files.iter_mut().filter(|file| file.download_url.is_none()) {
+            let Some(hash) = &file.sha1 else { continue };
+            if let Some(urls) = matches.get(&hash.to_ascii_lowercase()) {
+                file.download_url = urls.iter().find(|raw| {
+                    Url::parse(raw).is_ok_and(|url| crate::modrinth::is_pack_cdn(&url))
+                }).cloned();
+            }
+        }
     }
 }
 
@@ -1129,13 +1166,16 @@ fn download_file_inner(
     let url = Url::parse(path)
         .context("CurseForge returned an invalid file URL")
         .map_err(|err| TransferError::from_anyhow(None, err))?;
-    if !is_https_origin(&url, FORGECDN_ORIGINS) {
+    let client = if is_https_origin(&url, FORGECDN_ORIGINS) {
+        cdn_client(Cdn::Files)
+    } else if metadata.sha1.is_some() && crate::modrinth::is_pack_cdn(&url) {
+        crate::modrinth::pack_cdn_client_for_url(&url).map(Arc::new)
+    } else {
         return Err(TransferError::new(
             Some(&url),
             "CurseForge file URL is outside the download origin",
         ));
-    }
-    let client = cdn_client(Cdn::Files).map_err(|err| TransferError::from_anyhow(Some(&url), err))?;
+    }.map_err(|err| TransferError::from_anyhow(Some(&url), err))?;
     let response = client
         .get(url.clone())
         .send()
@@ -1818,6 +1858,75 @@ mod tests {
     }
 
     #[test]
+    fn blocked_mod_fallback_obeys_preference_and_matches_exact_file() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let api = format!("http://{}", listener.local_addr()?);
+        let _env = crate::build_config::EnvVarGuard::set("PRISM_MODRINTH_API_URL", &api);
+        let bytes = b"test mod archive";
+        let hash = format!("{:x}", Sha1::digest(bytes));
+        let other = "0".repeat(40);
+        let blocked = FlameResolvedFile {
+            project_id: 1, project_class_id: None, file_id: 2, file_name: "mod.jar".into(),
+            target_folder: "mods".into(), size: bytes.len() as u64, sha1: Some(hash.clone()),
+            md5: None, download_url: None, browser_download_url: None,
+        };
+        let mut files = vec![blocked.clone(); 4];
+        files[1].sha1 = Some(other.clone());
+        files[2].sha1 = None;
+        files[3].download_url = Some("https://edge.forgecdn.net/direct.jar".into());
+        let cancelled = AtomicBool::new(false);
+        let url = format!("{api}/match.jar");
+        let reply = json!({
+            (&hash): {"files": [
+                {"url": format!("{api}/wrong.jar"), "hashes": {"sha1": &other}},
+                {"url": "https://cdn.modrinth.com.invalid/bad.jar", "hashes": {"sha1": &hash}},
+                {"url": &url, "hashes": {"sha1": &hash}}
+            ]},
+            (&other): {"files": [{"url": &url, "hashes": {"sha1": &hash}}]}
+        }).to_string();
+        let server = thread::spawn(move || -> Result<()> {
+            for (prefix, body) in [("POST /version_files ", reply.as_bytes()), ("GET /match.jar ", bytes.as_slice())] {
+                let (mut stream, _) = listener.accept()?;
+                stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                let mut request = BufReader::new(&mut stream);
+                let mut line = String::new();
+                request.read_line(&mut line)?;
+                assert!(line.starts_with(prefix));
+                let mut size = 0_usize;
+                loop {
+                    line.clear();
+                    if request.read_line(&mut line)? == 0 || line == "\r\n" { break; }
+                    if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        size = len.trim().parse()?;
+                    }
+                }
+                if prefix.starts_with("POST") {
+                    let mut data = vec![0; size];
+                    request.read_exact(&mut data)?;
+                    let query: serde_json::Value = serde_json::from_slice(&data)?;
+                    assert_eq!(query, json!({"hashes":[other, hash], "algorithm":"sha1"}));
+                }
+                write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len())?;
+                stream.write_all(body)?;
+            }
+            Ok(())
+        });
+        resolve_modrinth_fallback(&mut files, false, &cancelled);
+        assert!(files[0].download_url.is_none());
+        resolve_modrinth_fallback(&mut files, true, &cancelled);
+        assert_eq!(files[0].download_url.as_deref(), Some(url.as_str()));
+        assert!(files[1].download_url.is_none() && files[2].download_url.is_none());
+        assert_eq!(files[3].download_url.as_deref(), Some("https://edge.forgecdn.net/direct.jar"));
+        let mut actual = Vec::new();
+        download_file(&files[0], &cancelled, |_, _| {})?.read_to_end(&mut actual)?;
+        assert_eq!(actual, bytes);
+        server.join().unwrap()?;
+        resolve_modrinth_fallback(std::slice::from_mut(&mut files[1]), true, &cancelled);
+        assert!(files[1].download_url.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn verifies_download_size_hashes_and_manual_file_position() -> Result<()> {
         let bytes = b"content";
         let mut metadata = FlameResolvedFile {
@@ -1898,6 +2007,29 @@ mod tests {
         assert_eq!(decode_icon(bytes.get_ref().as_slice())?, expected);
         assert!(decode_icon(io::repeat(0)).is_err());
         assert!(pack_icon("https://media.forgecdn.net.example.invalid/icon.png").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_file_of_delisted_project_needs_explicit_availability_and_distribution() -> Result<()> {
+        let mut project: FlameSearchItem = serde_json::from_value(project(10, 6, true))?;
+        project.is_available = Some(false);
+        let mut file: FlameFileMetadata = serde_json::from_value(file(
+            12, 10, Some("https://edge.forgecdn.net/files/test/fixture.jar")
+        ))?;
+        file.is_available = Some(true);
+        assert!(file.resolve(&project)?.download_url.is_none());
+        assert!(file.resolve_for(&project, true)?.download_url.is_some());
+        for blocked in [None, Some(false)] {
+            project.allow_mod_distribution = blocked;
+            assert!(file.resolve_for(&project, true)?.download_url.is_none());
+            project.allow_mod_distribution = Some(true);
+            file.is_available = blocked;
+            assert!(file.resolve_for(&project, true)?.download_url.is_none());
+            file.is_available = Some(true);
+        }
+        file.download_url = None;
+        assert!(file.resolve_for(&project, true)?.download_url.is_none());
         Ok(())
     }
 

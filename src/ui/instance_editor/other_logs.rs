@@ -256,12 +256,16 @@ impl Launcher {
             ui.set_width(width);
             ui.set_max_width(width);
             ui.spacing_mut().item_spacing.x = 12.0;
-            widgets::prism_checkbox_with_accent(
+            if widgets::prism_checkbox_with_accent(
                 ui,
                 &mut self.editor_other_log_wrap_lines,
                 "Wrap lines",
                 cb_fill,
-            );
+            ).changed() {
+                self.editor_page_state.other_log_layout.search.reset_cursor();
+                self.editor_other_log_scroll_to_match = false;
+                self.editor_other_log_scroll_to_bottom = true;
+            }
             widgets::prism_checkbox_with_accent(
                 ui,
                 &mut self.editor_other_log_color_lines,
@@ -525,6 +529,58 @@ impl Launcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn other_logs_rewrap_clears_selection_and_scrolls_to_last_line() -> Result<()> {
+        use crate::ui::{Store, shell_tests::{collect_all_texts, find_label_recursive}};
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().into())?;
+        let inst = store.create("Logs", "", "1.21.1", "default")?;
+        let logs = inst.checked_game_dir()?.join("logs");
+        fs::create_dir_all(&logs)?;
+        let file = logs.join("probe.log");
+        fs::write(&file, format!("needle {}\n{}last-line", "long ".repeat(60), "middle\n".repeat(100)))?;
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        launcher.editor_other_log_wrap_lines = true;
+        let frame = |launcher: &mut Launcher, events| ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(850.0, 560.0))),
+            events, ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| launcher.editor_other_logs_tab(ui, &inst, 805.0, 510.0));
+        });
+        let click = |launcher: &mut Launcher, label| -> anyhow::Result<egui::FullOutput> {
+            let out = frame(launcher, vec![]);
+            let pos = find_label_recursive(&out, label)?;
+            let button = |pressed| egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            };
+            let _ = frame(launcher, vec![egui::Event::PointerMoved(pos), button(true)]);
+            Ok(frame(launcher, vec![button(false)]))
+        };
+        let _ = frame(&mut launcher, vec![]);
+        launcher.editor_other_log_search = "needle".into();
+        click(&mut launcher, "Find")?;
+        assert!(launcher.editor_page_state.other_log_layout.search.active().is_some());
+        click(&mut launcher, "Wrap lines")?;
+        assert!(!launcher.editor_other_log_wrap_lines);
+        assert!(launcher.editor_page_state.other_log_layout.search.active().is_none());
+        assert_eq!(launcher.editor_page_state.other_log_layout.search.count(), 1);
+        let _ = frame(&mut launcher, vec![]);
+        let texts = collect_all_texts(&frame(&mut launcher, vec![]));
+        assert!(texts.iter().any(|(text, _)| text.contains("last-line")));
+        assert!(!texts.iter().any(|(text, _)| text.contains("needle long")));
+        click(&mut launcher, "Delete Selected")?;
+        let _ = frame(&mut launcher, vec![]);
+        let modal = collect_all_texts(&frame(&mut launcher, vec![]));
+        assert!(modal.iter().any(|(text, _)| text.contains("permanently gone")));
+        assert!(modal.iter().any(|(text, _)| text.contains("logs/probe.log")));
+        click(&mut launcher, "No")?;
+        assert!(launcher.editor_other_log_confirm_delete_one.is_none());
+        assert!(file.is_file());
+        Ok(())
+    }
 
     #[test]
     fn limited_gzip_logs_preserve_line_boundaries_and_lossy_text() -> Result<()> {

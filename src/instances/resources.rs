@@ -326,6 +326,8 @@ pub struct ResourceEntry {
     pub enabled: bool,
     pub is_dir: bool,
     pub hard_linked: bool,
+    #[serde(default)]
+    pub mod_loader: String,
     pub authors: Vec<String>,
     pub description: String,
     pub homepage: String,
@@ -380,13 +382,8 @@ impl ResourceEntry {
     }
 
     pub fn effective_homepage(&self) -> String {
-        if !self.homepage.is_empty() {
-            return self.homepage.clone();
-        }
-        self.meta
-            .as_ref()
-            .and_then(PwTomlMetadata::homepage_url)
-            .unwrap_or_default()
+        self.meta.as_ref().and_then(PwTomlMetadata::homepage_url)
+            .unwrap_or_else(|| self.homepage.clone())
     }
 
     pub fn effective_version(&self) -> &str {
@@ -784,9 +781,7 @@ pub fn serialize_pw_toml(meta: &PwTomlMetadata) -> String {
             escape_toml_str(&meta.version_number)
         ));
     }
-    if meta.lock_update {
-        out.push_str("x-prismlauncher-lock-update = true\n");
-    }
+    out.push_str(&format!("x-prismlauncher-lock-update = {}\n", meta.lock_update));
 
     for dependency in &meta.dependencies {
         out.push_str("\n[[x-prismlauncher-dependencies]]\n");
@@ -1058,7 +1053,7 @@ fn inspect_pack_archive(path: &Path, is_dir: bool) -> (String, Option<ResourcePa
     (desc, format, icon, hard_linked)
 }
 
-const RESOURCE_CACHE_SCHEMA_VERSION: u32 = 4;
+const RESOURCE_CACHE_SCHEMA_VERSION: u32 = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PackFileStamp {
@@ -1375,6 +1370,7 @@ fn inspect_uncached_resource(
     pw_meta: Option<PwTomlMetadata>,
 ) -> CachedResourceRecord {
     let stem = base_stem_for_file(base_name, stamp.is_dir);
+    let mut mod_loader = String::new();
     let (
         internal_id,
         raw_name,
@@ -1393,9 +1389,10 @@ fn inspect_uncached_resource(
             let hard_linked = crate::system::filesystem::has_multiple_hard_links_file(&file);
             if let Ok(mut zip) = ZipArchive::new(BufReader::new(file)) {
                 let fabric = mod_meta::read_bounded_meta_entry(&mut zip, "fabric.mod.json");
-                let (id, jname, jver, jdesc, jauthors, _loader) =
+                let (id, jname, jver, jdesc, jauthors, loader) =
                     mod_meta::inspect_jar_with_fabric(&mut zip, &path, fabric.as_deref())
                         .unwrap_or_else(|_| (stem.clone(), stem.clone(), String::new(), String::new(), Vec::new(), String::new()));
+                mod_loader = loader;
                 let (homepage, issues, licenses, icon, reqs) =
                     inspect_jar_extra_archive(&mut zip, fabric.as_deref());
                 (
@@ -1475,6 +1472,7 @@ fn inspect_uncached_resource(
         enabled: stamp.enabled,
         is_dir: stamp.is_dir,
         hard_linked,
+        mod_loader,
         authors,
         description,
         homepage,
@@ -1704,6 +1702,7 @@ fn scan_resource_directory(
                 enabled,
                 is_dir,
                 hard_linked: false,
+                mod_loader: String::new(),
                 authors: Vec::new(),
                 description: String::new(),
                 homepage: String::new(),
@@ -2262,6 +2261,10 @@ mod resource_tests {
         assert_eq!(parsed.provider, "modrinth");
         assert_eq!(parsed.project_id, "AANobbMI");
         assert!(parsed.lock_update);
+        set_update_lock(dir.path(), &parsed, false)?;
+        let unlocked = fs::read_to_string(dir.path().join(".index/sodium.pw.toml"))?;
+        assert!(unlocked.contains("x-prismlauncher-lock-update = false"));
+        assert!(!parse_pw_toml("sodium.pw.toml", &unlocked).lock_update);
 
         let cf = PwTomlMetadata {
             slug: "jei".into(),
@@ -2451,7 +2454,7 @@ mod resource_tests {
     }
 
     #[test]
-    fn resource_cache_preserves_flat_v4_json_and_icon_bytes() -> Result<()> {
+    fn resource_cache_preserves_flat_v5_json_and_icon_bytes() -> Result<()> {
         let dir = tempdir()?;
         let packs = dir.path().join("packs");
         let pack = packs.join("fixture");
@@ -2466,7 +2469,7 @@ mod resource_tests {
         let snapshot: ResourceCacheSnapshot = serde_json::from_slice(&bytes)?;
         assert_eq!(bytes, serde_json::to_vec(&snapshot)?);
         let mut legacy = serde_json::to_value(&first.cache)?;
-        legacy["version"] = json!(4);
+        legacy["version"] = json!(5);
         legacy["kind_id"] = json!(kind.id());
         assert_eq!(serde_json::from_slice::<Value>(&fs::read(&path)?)?, legacy);
         legacy["extra"] = json!([1, 2, 3]);
@@ -2476,7 +2479,7 @@ mod resource_tests {
         assert!(first.entries[0].icon_png.is_some());
         assert_eq!(reopened.entries[0].icon_png, first.entries[0].icon_png);
         assert!(read_resource_disk_cache(&path, ResourceKind::Mods).is_none());
-        legacy["version"] = json!(3);
+        legacy["version"] = json!(4);
         fs::write(&path, serde_json::to_vec(&legacy)?)?;
         assert_eq!(scan()?.parsed_count, 1);
         Ok(())

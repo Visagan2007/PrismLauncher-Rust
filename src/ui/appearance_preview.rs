@@ -181,7 +181,7 @@ pub(super) fn console_with_font(ui: &mut Ui, width: f32, font_family: &str, font
         .inner_margin(8)
         .corner_radius(0)
         .show(ui, |ui| {
-            ui.set_min_size(eframe::egui::vec2(width, 125.0));
+            ui.set_min_size(eframe::egui::vec2(width, 145.0));
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
                 for (level, text) in lines {
@@ -222,7 +222,7 @@ mod tests {
             });
             let launcher = launcher.expect("Preview shows the running launcher version");
             assert!(output.shapes.iter().any(|shape| {
-                matches!(&shape.shape, Shape::Rect(rect) if rect.fill == background && rect.rect.width() >= 400.0)
+                matches!(&shape.shape, Shape::Rect(rect) if rect.fill == background && rect.rect.width() >= 400.0 && rect.rect.height() >= 145.0)
             }));
             palettes.push((background, launcher));
         }

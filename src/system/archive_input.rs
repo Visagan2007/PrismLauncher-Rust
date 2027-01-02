@@ -295,6 +295,40 @@ pub(crate) struct DownloadedArchive {
     pub filename: OsString,
 }
 
+/// Run only from the import worker. Every retry repeats the same GET and
+/// constructs a fresh temporary archive, never the later installation step.
+pub(crate) fn download_import_with_retry(
+    url: &Url,
+    cancelled: &AtomicBool,
+    progress: &Arc<TaskProgress>,
+) -> Result<DownloadedArchive> {
+    use crate::system::progress::{FailedTransferInfo, RetryDecision};
+    let mut attempt = 0u32;
+    loop {
+        attempt = attempt.saturating_add(1);
+        let error = match download_named_remote_with_progress(url, cancelled, Some(progress)) {
+            Ok(archive) => return Ok(archive),
+            Err(error) => error,
+        };
+        if cancelled.load(Ordering::Acquire) || progress.is_cancelled()
+            || !(error.is::<reqwest::Error>() || error.is::<http::TransferError>()
+                || error.to_string().starts_with("Archive server returned HTTP"))
+        {
+            return Err(error);
+        }
+        let mut display = url.clone();
+        display.set_query(None);
+        let detail = FailedTransferInfo {
+            url: http::TransferError::scrub_url(&display),
+            error: format!("{error:#}"),
+        };
+        if progress.prompt_retry("Downloading archive", attempt, 1, vec![detail]) != RetryDecision::Retry {
+            progress.abort();
+            return Err(error);
+        }
+    }
+}
+
 pub(crate) fn download_named_remote_with_progress(
     url: &Url,
     cancelled: &AtomicBool,
@@ -591,6 +625,56 @@ mod tests {
                 .collect()
         });
         (base, worker)
+    }
+
+    #[test]
+    fn import_retries_404_with_original_url_and_reports_real_attempts() -> Result<()> {
+        use crate::system::progress::RetryDecision;
+        const MISSING: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nfixture";
+        for succeed in [false, true] {
+            let (base, requests) = http_fixture(vec![MISSING, MISSING, if succeed { OK } else { MISSING }]);
+            let url = base.join("pack.zip?token=fixture")?;
+            let progress = TaskProgress::noop();
+            let worker = {
+                let progress = progress.clone();
+                thread::spawn(move || download_import_with_retry(&url, progress.cancelled_flag(), &progress))
+            };
+            for number in 1..=if succeed { 2 } else { 3 } {
+                let deadline = std::time::Instant::now() + Duration::from_secs(8);
+                let prompt = loop {
+                    if let Some(prompt) = progress.snapshot().retry_prompt
+                        && prompt.attempt == number
+                    {
+                        break prompt;
+                    }
+                    if std::time::Instant::now() >= deadline || worker.is_finished() {
+                        progress.abort();
+                        bail!("Missing archive retry prompt {number}");
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                };
+                assert_eq!(prompt.total_requests, 1);
+                assert_eq!(prompt.failed_requests.len(), 1);
+                assert_eq!(prompt.failed_requests[0].url, base.join("pack.zip")?.as_str());
+                assert!(prompt.failed_requests[0].error.contains("404"));
+                progress.resolve_retry_prompt(prompt.id, if number == 3 {
+                    RetryDecision::Abort
+                } else {
+                    RetryDecision::Retry
+                });
+            }
+            let result = worker.join().unwrap();
+            if succeed {
+                assert_eq!(std::fs::read(result?.file.path())?, b"fixture");
+            } else {
+                assert!(result.is_err() && progress.is_cancelled());
+            }
+            let lines = requests.join().unwrap();
+            assert_eq!(lines.len(), 3);
+            assert!(lines.iter().all(|req| req[0].starts_with("GET /pack.zip?token=fixture ")));
+        }
+        Ok(())
     }
 
     #[test]

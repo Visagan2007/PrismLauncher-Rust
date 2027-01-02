@@ -44,7 +44,7 @@ pub(in crate::ui) struct SettingsPageState {
     env_selected: Option<usize>,
     java_test_request: Option<u64>,
     java_test_result: Option<(bool, String)>,
-    java_picker_open: bool,
+    java_picker: Option<crate::ui::java_discovery::JavaList>,
     java_32_bit_warning: Option<MessageBoxState>,
     java_jvm_args_warning: Option<(String, String, MessageBoxState)>,
     pub(in crate::ui) java_downloader_open: bool,
@@ -61,14 +61,14 @@ impl SettingsPageState {
 
     fn has_modal(&self) -> bool {
         let downloader = self.java_downloader_open;
-        self.java_picker_open
+        self.java_picker.is_some()
             || downloader
             || self.java_32_bit_warning.is_some()
             || self.java_jvm_args_warning.is_some()
     }
 
     pub(in crate::ui) fn select_java_runtime(&mut self, runtime: &crate::java_detector::JavaRuntime) {
-        self.draft.java.java_path = Some(runtime.path.to_string_lossy().into_owned());
+        self.draft.java.java_path = Some(crate::ui::widgets::display_path(&runtime.path));
         self.draft.java.override_location = true;
         self.java_test_request = None;
         self.java_test_result = None;
@@ -83,7 +83,9 @@ impl SettingsPageState {
     }
 
     pub(in crate::ui) fn automatic_java_changed(&mut self, instance_id: &str) {
-        if self.dirty_since.is_none() && self.loaded_instance_id.as_deref() == Some(instance_id) {
+        if self.dirty_since.is_none() && !self.latest_version_changed()
+            && self.loaded_instance_id.as_deref() == Some(instance_id)
+        {
             self.invalidate();
         }
     }
@@ -96,12 +98,31 @@ impl SettingsPageState {
     }
 
     pub(in crate::ui) fn flush_pending(&mut self, store: &crate::instances::Store) -> Option<anyhow::Error> {
-        self.dirty_since?;
+        if self.dirty_since.is_none() && !self.latest_version_changed() {
+            return None;
+        }
+        self.save_snapshot(store, self.draft.clone())
+    }
+
+    fn latest_version_changed(&self) -> bool {
+        self.draft.use_latest_mc_version != self.saved.use_latest_mc_version
+            || self.draft.use_latest_mc_release_only != self.saved.use_latest_mc_release_only
+    }
+
+    fn autosave(&mut self, store: &crate::instances::Store) -> Option<anyhow::Error> {
+        // Apply the latest-version group only when the editor applies its settings.
+        let mut snapshot = self.draft.clone();
+        snapshot.use_latest_mc_version = self.saved.use_latest_mc_version;
+        snapshot.use_latest_mc_release_only = self.saved.use_latest_mc_release_only;
+        self.save_snapshot(store, snapshot)
+    }
+
+    fn save_snapshot(&mut self, store: &crate::instances::Store, snapshot: InstanceAllSettings) -> Option<anyhow::Error> {
         let inst = self.loaded_instance.as_ref()?;
-        match self.draft.write_changes_to_instance(&self.saved, store, inst) {
+        match snapshot.write_changes_to_instance(&self.saved, store, inst) {
             Ok(()) => {
                 self.dirty_since = None;
-                self.saved.clone_from(&self.draft);
+                self.saved = snapshot;
                 None
             }
             Err(error) => {
@@ -160,6 +181,7 @@ impl SettingsPageState {
                     let ls = prefs.launch_settings();
                     loaded.java.min_mb = Some(ls.min_mb);
                     loaded.java.max_mb = Some(ls.max_mb);
+                    loaded.java.permgen_mb = prefs.permgen_mb;
                     loaded.low_mem_warning = prefs.warn_low_memory;
                 }
                 if !loaded.java.override_args {
@@ -225,7 +247,7 @@ impl Launcher {
             && let Some(err) = self
                 .editor_page_state
                 .settings_page
-                .flush_pending(&self.store)
+                .autosave(&self.store)
         {
             self.show_error(err);
         }
@@ -242,26 +264,25 @@ impl Launcher {
             let (rect, resp) = ui.allocate_exact_size(vec2(width, cmd_link_h), Sense::click());
             if ui.is_rect_visible(rect) {
                 let p = ui.painter().with_clip_rect(rect);
-                if resp.hovered() {
-                    p.rect(
-                        rect,
-                        3.0,
-                        ui.visuals().widgets.hovered.bg_fill,
-                        ui.visuals().widgets.hovered.bg_stroke,
-                        egui::StrokeKind::Inside,
-                    );
+                let style = ui.style().interact(&resp);
+                p.rect(rect.shrink(0.5), 3.0, style.weak_bg_fill, style.bg_stroke, egui::StrokeKind::Inside);
+                let center = rect.left_center() + vec2(19.0, 0.0);
+                let stroke = egui::Stroke::new(2.0_f32, ui.visuals().hyperlink_color);
+                p.line_segment([center - vec2(7.0, 0.0), center + vec2(6.0, 0.0)], stroke);
+                for dy in [-5.0, 5.0] {
+                    p.line_segment([center + vec2(1.0, dy), center + vec2(6.0, 0.0)], stroke);
                 }
                 let text_col = ui.visuals().text_color();
                 let weak_col = ui.visuals().weak_text_color();
                 p.text(
-                    egui::pos2(rect.left() + 12.0, rect.top() + 8.0),
+                    egui::pos2(rect.left() + 36.0, rect.top() + 8.0),
                     egui::Align2::LEFT_TOP,
                     "Open Global Settings",
                     egui::FontId::proportional(13.5),
                     text_col,
                 );
                 p.text(
-                    egui::pos2(rect.left() + 12.0, rect.top() + 25.0),
+                    egui::pos2(rect.left() + 36.0, rect.top() + 25.0),
                     egui::Align2::LEFT_TOP,
                     "The settings here are overrides for global settings.",
                     egui::FontId::proportional(11.5),
@@ -578,11 +599,9 @@ impl Launcher {
                                         }
                                         ui.add_enabled_ui(!state.draft.join_world_mode, |ui| {
                                             if ui
-                                                .add(
-                                                    egui::TextEdit::singleline(
-                                                        &mut state.draft.join_server_address,
-                                                    )
-                                                    .desired_width(200.0),
+                                                .add_sized(
+                                                    [200.0, ui.spacing().interact_size.y],
+                                                    egui::TextEdit::singleline(&mut state.draft.join_server_address),
                                                 )
                                                 .changed()
                                             {
@@ -600,11 +619,14 @@ impl Launcher {
                                             )
                                             .changed()
                                             {
+                                                if state.draft.join_world.is_empty() && let Some(first) = state.worlds.first() {
+                                                    state.draft.join_world.clone_from(first);
+                                                }
                                                 imm = true;
                                             }
                                             ui.add_enabled_ui(state.draft.join_world_mode, |ui| {
                                                 let current = if state.draft.join_world.is_empty() {
-                                                    "(Select world)"
+                                                        state.worlds.first().map_or("", String::as_str)
                                                 } else {
                                                     state.draft.join_world.as_str()
                                                 };
@@ -680,7 +702,7 @@ impl Launcher {
 
                         ui.add_space(8.0);
                         // 8. Always use the latest minecraft version
-                        let (lat_toggled, lat_inner) = checkable_settings_group_box(
+                        checkable_settings_group_box(
                             ui,
                             "Always use the latest minecraft version",
                             &mut state.draft.use_latest_mc_version,
@@ -703,7 +725,6 @@ impl Launcher {
                                 c
                             },
                         );
-                        immediate_save |= lat_toggled || lat_inner;
                     });
                 }
 
@@ -746,7 +767,7 @@ impl Launcher {
                                             .pick_file()
                                     {
                                         state.draft.java.java_path =
-                                            Some(picked.to_string_lossy().into_owned());
+                                            Some(crate::ui::widgets::display_path(&picked));
                                         state.java_test_request = None;
                                         state.java_test_result = None;
                                         imm = true;
@@ -853,6 +874,22 @@ impl Launcher {
                                     }
                                     ui.label(tr("(-Xmx)"));
                                 });
+                                ui.horizontal(|ui| {
+                                    let mut permgen = state.draft.java.permgen_mb.unwrap_or(128).clamp(4, 1_048_576);
+                                    ui.add_sized([label_w, 22.0], egui::Label::new(tr("PermGen Size:")));
+                                    if settings_spinbox(ui, &mut permgen, SpinboxSpec {
+                                        label: "PermGen memory",
+                                        range: 4..=1_048_576,
+                                        step: 8,
+                                        width: 118.0,
+                                        suffix: " MiB",
+                                        ..Default::default()
+                                    }) {
+                                        state.draft.java.permgen_mb = Some(permgen);
+                                        c = true;
+                                    }
+                                    ui.label(tr("(-XX:PermSize)"));
+                                });
                                 ui.add_space(4.0);
                                 c |= prism_checkbox(
                                     ui,
@@ -878,6 +915,7 @@ impl Launcher {
                             let ls = prefs_snapshot.launch_settings();
                             state.draft.java.min_mb = Some(ls.min_mb);
                             state.draft.java.max_mb = Some(ls.max_mb);
+                            state.draft.java.permgen_mb = prefs_snapshot.permgen_mb;
                             state.draft.low_mem_warning = prefs_snapshot.warn_low_memory;
                         }
                         immediate_save |= m_toggled || m_inner;
@@ -893,7 +931,7 @@ impl Launcher {
                                 if ui
                                     .add(
                                         egui::TextEdit::multiline(&mut args)
-                                            .desired_rows(3)
+                                            .desired_rows(7)
                                             .desired_width(ui.available_width()),
                                     )
                                     .changed()
@@ -1075,16 +1113,10 @@ impl Launcher {
                         ui.horizontal(|ui| {
                             let btn_size = vec2(74.0, 22.0);
                             if ui.add(egui::Button::new(tr("Add")).min_size(btn_size)).clicked() {
-                                state.draft.env_vars.push(("ENV_VAR".into(), "value".into()));
-                                state.env_selected = Some(state.draft.env_vars.len() - 1);
+                                state.env_selected = Some(crate::ui::settings_dialog::add_environment_variable(&mut state.draft.env_vars));
                                 immediate_save = true;
                             }
-                            let can_remove = state
-                                .env_selected
-                                .is_some_and(|i| i < state.draft.env_vars.len());
-                            if ui
-                                .add_enabled(can_remove, egui::Button::new(tr("Remove")).min_size(btn_size))
-                                .clicked()
+                            if ui.add(egui::Button::new(tr("Remove")).min_size(btn_size)).clicked()
                                 && let Some(idx) = state.env_selected.take()
                                 && idx < state.draft.env_vars.len()
                             {
@@ -1093,11 +1125,7 @@ impl Launcher {
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui
-                                    .add_enabled(
-                                        !state.draft.env_vars.is_empty(),
-                                        egui::Button::new(tr("Clear")).min_size(btn_size),
-                                    )
-                                    .clicked()
+                                    .add(egui::Button::new(tr("Clear")).min_size(btn_size)).clicked()
                                 {
                                     state.draft.env_vars.clear();
                                     state.env_selected = None;
@@ -1203,7 +1231,7 @@ impl Launcher {
             } else if immediate_save {
                 let settings = &mut self.editor_page_state.settings_page;
                 settings.dirty_since = Some(Instant::now());
-                if let Some(err) = settings.flush_pending(&self.store) {
+                if let Some(err) = settings.autosave(&self.store) {
                     self.show_error(err);
                 }
             } else if debounced_save {
@@ -1236,88 +1264,29 @@ impl Launcher {
 
         if open_java_detect && !ui.is_sizing_pass() {
             self.start_java_discovery(ui.ctx());
-            self.editor_page_state.settings_page.java_picker_open = true;
+            self.editor_page_state.settings_page.java_picker = Some(Default::default());
         }
         let parent_enabled = ui.is_enabled();
-        if self.editor_page_state.settings_page.java_picker_open {
-            let modal_id = egui::Id::new("instance_java_picker");
-            let modal = super::widgets::show_modal_with_enabled(
-                ui.ctx(),
-                modal_id,
-                egui::Modal::default_area(modal_id).interactable(parent_enabled),
-                None,
-                None,
-                parent_enabled,
-                |ui| {
-                if !parent_enabled {
-                    ui.disable();
+        if let Some(mut list) = self.editor_page_state.settings_page.java_picker.take() {
+            use crate::ui::java_discovery::JavaChoice;
+            match self.java_picker(ui.ctx(), None, &mut list, parent_enabled) {
+                JavaChoice::Pending => self.editor_page_state.settings_page.java_picker = Some(list),
+                JavaChoice::Accept(runtime) => {
+                    self.editor_page_state.settings_page.select_java_runtime(&runtime);
+                    self.save_edit_page_settings();
                 }
-                ui.set_width(530.0);
-                ui.heading(tr("Select a Java version"));
-                ui.separator();
-                let mut selected = None;
-                match &self.java_discovery {
-                    super::JavaDiscovery::Finished(Ok(runtimes)) if runtimes.is_empty() => {
-                        ui.label(tr("No Java installations were detected on this system."));
-                    }
-                    super::JavaDiscovery::Finished(Ok(runtimes)) => {
-                        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                            for runtime in runtimes {
-                                let label = format!("{} ({}) — {}", runtime.version, runtime.arch, runtime.path.display());
-                                if ui.button(label).clicked() {
-                                    selected = Some(runtime.clone());
-                                }
-                            }
-                        });
-                    }
-                    super::JavaDiscovery::Finished(Err(error)) => {
-                        ui.colored_label(ui.visuals().error_fg_color, error);
-                    }
-                    _ => {
-                        ui.spinner();
-                        ui.label(tr("Detecting Java installations…"));
-                    }
-                }
-                let cancel = super::widgets::dialog_buttons(ui, |ui| ui.button(tr("Cancel")).clicked());
-                (selected, cancel)
-            });
-            if let Some(runtime) = modal.inner.0 {
-                self.editor_page_state.settings_page.select_java_runtime(&runtime);
-                self.editor_page_state.settings_page.java_picker_open = false;
-                self.save_edit_page_settings();
-            } else if modal.inner.1 || (parent_enabled && super::widgets::dialog_escape(ui.ctx(), &modal)) {
-                self.editor_page_state.settings_page.java_picker_open = false;
-                self.java_discovery = super::JavaDiscovery::default();
+                JavaChoice::Cancel => self.java_discovery = super::JavaDiscovery::default(),
             }
         }
 
         {
             if open_java_downloader && !ui.is_sizing_pass() {
                 self.editor_page_state.settings_page.java_downloader_open = true;
-                self.managed_java_install.open = true;
+                self.managed_java_install.open_for_instance(&self.store.root, instance);
             }
             if self.editor_page_state.settings_page.java_downloader_open {
-                let modal_id = egui::Id::new("instance_java_downloader");
-                let modal = super::widgets::show_modal_with_enabled(
-                    ui.ctx(),
-                    modal_id,
-                    egui::Modal::default_area(modal_id).interactable(parent_enabled),
-                    None,
-                    None,
-                    parent_enabled,
-                    |ui| {
-                    if !parent_enabled {
-                        ui.disable();
-                    }
-                    ui.set_width(400.0);
-                    self.managed_java_controls(ui);
-                });
-                if !self.managed_java_install.open
-                    || (parent_enabled && super::widgets::dialog_escape(ui.ctx(), &modal))
-                {
-                    self.managed_java_install.close();
-                    self.editor_page_state.settings_page.java_downloader_open = false;
-                }
+                self.managed_java_dialog(ui.ctx(), parent_enabled);
+                self.editor_page_state.settings_page.java_downloader_open = self.managed_java_install.open;
             }
         }
 
@@ -1542,6 +1511,108 @@ fn path_relative_to(path: &std::path::Path, base: &std::path::Path) -> Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_auto_join_keeps_the_selected_server_and_visible_radio() -> anyhow::Result<()> {
+        use crate::ui::{Request, Store, shell_tests::find_label_recursive};
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().into())?;
+        let inst = store.create("Legacy", "", "1.8.9", "default")?;
+        let address = "audit.invalid:25566";
+        InstanceAllSettings {
+            join_on_launch: true,
+            join_server_address: address.into(),
+            ..Default::default()
+        }.write_to_instance(&store, &inst)?;
+        let ctx = egui::Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        launcher.world_join_support.insert(inst.id.clone(), Request::Ready(false));
+        let frame = |launcher: &mut Launcher, events| ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(660.0, 1360.0))),
+            events, ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| launcher.editor_settings_tab(ui, &inst, 620.0, 1320.0));
+        });
+        let _ = frame(&mut launcher, vec![]);
+        let out = frame(&mut launcher, vec![]);
+        let label = find_label_recursive(&out, "Server address:")?;
+        let field = find_label_recursive(&out, address)?;
+        assert!(field.x > label.x && (field.y - label.y).abs() < 6.0);
+        assert!(find_label_recursive(&out, "Singleplayer world:").is_err());
+        let pos = out.shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Circle(circle) if circle.radius > 5.0 && circle.center.x < label.x
+                && (circle.center.y - label.y).abs() < 2.0 => {
+                assert!(clipped.clip_rect.contains_rect(circle.visual_bounding_rect()));
+                Some(circle.center)
+            }
+            _ => None,
+        }).expect("Server radio should be visible");
+        for pressed in [true, false] {
+            let _ = frame(&mut launcher, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert!(launcher.save_edit_page_settings());
+        let settings = InstanceAllSettings::read_from_instance(&inst)?;
+        assert!(settings.join_on_launch && !settings.join_world_mode);
+        assert_eq!(settings.join_server_address, address);
+        Ok(())
+    }
+
+    #[test]
+    fn general_displays_first_world_and_opens_global_settings_from_arrow() -> anyhow::Result<()> {
+        use crate::ui::{Request, Store, shell_tests::find_label_recursive};
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().into())?;
+        let inst = store.create("Settings", "", "1.21.1", "default")?;
+        let ctx = egui::Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        launcher.world_join_support.insert(inst.id.clone(), Request::Ready(true));
+        let frame = |launcher: &mut Launcher, events| ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(920.0, 1360.0))),
+            events, ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| launcher.editor_settings_tab(ui, &inst, 880.0, 1320.0));
+        });
+        let _ = frame(&mut launcher, vec![]);
+        let state = &mut launcher.editor_page_state.settings_page;
+        state.worlds = vec!["Sample".into(), "Second World".into()];
+        assert!(!state.draft.join_on_launch);
+        let out = frame(&mut launcher, vec![]);
+        find_label_recursive(&out, "Sample")?;
+        assert!(launcher.editor_page_state.settings_page.draft.join_world.is_empty());
+        for label in ["Always use the latest minecraft version", "Any"] {
+            let out = frame(&mut launcher, vec![]);
+            let pos = find_label_recursive(&out, label)?;
+            for pressed in [true, false] {
+                let _ = frame(&mut launcher, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        }
+        let state = &mut launcher.editor_page_state.settings_page;
+        assert!(state.draft.use_latest_mc_version && !state.draft.use_latest_mc_release_only);
+        assert!(state.autosave(&launcher.store).is_none());
+        let before = InstanceAllSettings::read_from_instance(&inst)?;
+        assert!(!before.use_latest_mc_version && before.use_latest_mc_release_only);
+        assert!(launcher.save_edit_page_settings());
+        let after = InstanceAllSettings::read_from_instance(&inst)?;
+        assert!(after.use_latest_mc_version && !after.use_latest_mc_release_only);
+        let title = find_label_recursive(&out, "Open Global Settings")?;
+        let subtitle = find_label_recursive(&out, "The settings here are overrides for global settings.")?;
+        assert!(subtitle.y > title.y);
+        let pos = egui::pos2(27.0, (title.y + subtitle.y) / 2.0);
+        let click = |pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame(&mut launcher, vec![egui::Event::PointerMoved(pos), click(true)]);
+        let _ = frame(&mut launcher, vec![click(false)]);
+        assert!(matches!(launcher.dialog, Some(Dialog::Settings(SettingPage::Minecraft))));
+        assert!(matches!(&launcher.edit_return, Some((id, EditPage::Settings)) if id == &inst.id));
+        launcher.request_close_dialog(&ctx);
+        assert!(matches!(&launcher.dialog, Some(Dialog::Edit(i, EditPage::Settings, _)) if i.id == inst.id));
+        Ok(())
+    }
 
     #[test]
     fn memory_warnings_prioritize_system_capacity_and_use_strict_ninety_percent() {

@@ -651,6 +651,17 @@ fn show_network_job_failed_modal(
     state: &mut ProgressDialogUiState,
     prompt: &RetryDialogState,
 ) {
+    if let Some(resolved) = network_job_failed_decision(ctx, state, prompt, false) {
+        state.progress.resolve_retry_prompt(prompt.id, resolved);
+    }
+}
+
+pub(super) fn network_job_failed_decision(
+    ctx: &Context,
+    state: &mut ProgressDialogUiState,
+    prompt: &RetryDialogState,
+    nested: bool,
+) -> Option<RetryDecision> {
     if state.retry_prompt_id.replace(prompt.id) != Some(prompt.id) {
         state.retry_selection.clear();
         state.retry_anchor = None;
@@ -682,7 +693,7 @@ fn show_network_job_failed_modal(
     let modal_area = egui::Modal::default_area(modal_id).constrain(true);
     let modal_layer = modal_area.layer();
     let progress_layer = egui::Modal::default_area(Id::new(PROGRESS_MODAL_ID)).layer();
-    let obscured = ctx.memory(|m| {
+    let obscured = !nested && ctx.memory(|m| {
         m.top_modal_layer()
             .is_some_and(|layer| layer != modal_layer && layer != progress_layer)
     });
@@ -973,11 +984,11 @@ fn show_network_job_failed_modal(
         decision = Some(RetryDecision::Abort);
     }
 
-    if let Some(resolved) = decision {
+    if decision.is_some() {
         state.retry_selection.clear();
         state.retry_anchor = None;
-        state.progress.resolve_retry_prompt(prompt.id, resolved);
     }
+    decision
 }
 
 #[cfg(test)]

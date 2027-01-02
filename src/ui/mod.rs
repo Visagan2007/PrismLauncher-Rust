@@ -36,6 +36,7 @@ mod browser_ui;
 mod custom_commands;
 mod custom_icons;
 mod update_dialog;
+mod about_credits;
 mod dialogs;
 mod flame_browser;
 mod flame_install;
@@ -288,8 +289,8 @@ const BUG_REPORT_LINK: (&str, &str) = (
 );
 const COMMUNITY_LINKS: [(&str, &str, &str, &str); 3] = [
     ("PRISM_MATRIX_URL", "https://matrix.to/#/#prismlauncher:matrix.org", "matrix", "Matrix Space"),
-    ("PRISM_DISCORD_URL", "https://discord.gg/prismlauncher", "discord", "Discord Guild"),
-    ("PRISM_SUBREDDIT_URL", "https://www.reddit.com/r/PrismLauncher", "reddit-alien", "Reddit"),
+    ("PRISM_DISCORD_URL", "https://discord.gg/ArX2nafFz2", "discord", "Discord Guild"),
+    ("PRISM_SUBREDDIT_URL", "https://www.reddit.com/r/PrismLauncher", "reddit-alien", "Subreddit"),
 ];
 
 const TOOLBAR_POP_DURATION_SECS: f32 = 0.19;
@@ -429,6 +430,7 @@ pub struct Launcher {
     collapsed: HashSet<String>,
     group_icons: HashMap<String, String>,
     selected: Option<String>,
+    selected_duration_hours: bool,
     instance_uuids: HashMap<String, uuid::Uuid>,
     instance_listing_stamp: Option<u64>,
     first_listing_deadline: Option<Instant>,
@@ -515,14 +517,13 @@ pub struct Launcher {
     settings_initial_pastebin: Option<String>,
     selected_account_idx: Option<usize>,
     offline_name_input: String,
+    focus_offline_name: bool,
     offline_name_allow_invalid: bool,
     show_offline_account_input: bool,
     pub(in crate::ui) msa_login: Option<msa_login_dialog::MsaLoginDialog>,
     pub(in crate::ui) launch_refresh_wait: Option<PendingRefreshLaunch>,
     pub(in crate::ui) pending_reauth_launch: Option<(Instance, Option<LaunchTarget>, String)>,
     pending_account_launch: Option<Box<dialogs::AccountLaunchRequest>>,
-    java_test_status: Option<String>,
-    java_test_ok: bool,
     java_test_request: Option<u64>,
     pub(in crate::ui) pending_settings_modal: Option<SettingsMessageModal>,
     java_discovery: JavaDiscovery,
@@ -614,6 +615,7 @@ impl Launcher {
             collapsed: HashSet::new(),
             group_icons: HashMap::new(),
             selected: None,
+            selected_duration_hours: false,
             instance_uuids: HashMap::new(),
             instance_listing_stamp: None,
             first_listing_deadline: None,
@@ -698,14 +700,13 @@ impl Launcher {
             settings_initial_pastebin: None,
             selected_account_idx: None,
             offline_name_input: String::new(),
+            focus_offline_name: false,
             offline_name_allow_invalid: false,
             show_offline_account_input: false,
             msa_login: None,
             launch_refresh_wait: None,
             pending_reauth_launch: None,
             pending_account_launch: None,
-            java_test_status: None,
-            java_test_ok: true,
             java_test_request: None,
             pending_settings_modal: None,
             java_discovery: JavaDiscovery::default(),
@@ -732,25 +733,17 @@ impl Launcher {
             tx,
             rx,
         };
-        let migrated_window_size = if let Some(error) = preferences_error {
+        if let Some(error) = preferences_error {
             launcher.show_error(error);
-            false
         } else {
             launcher.preferences.normalize_appearance();
-            !launcher.preferences.default_window_size_applied
-                && launcher.preferences.apply_default_window_size(
-                    crate::system::display::primary_display_resolution(),
-                )
-        };
+        }
         let displayed_instances = launcher.configured_folder(&launcher.preferences.instances_folder, "instances");
         if !displayed_instances.canonicalize().is_ok_and(|path| path == launcher.store.instances_dir()) {
             let path = launcher.store.instances_dir();
             let display = path.strip_prefix(&launcher.store.root).unwrap_or(path);
             launcher.preferences.instances_folder = crate::instances::components::strip_windows_verbatim(display.to_path_buf())
                 .to_string_lossy().into_owned();
-        }
-        if has_saved_prefs && migrated_window_size {
-            let _ = launcher.preferences.write(&launcher.store.root);
         }
         launcher.reload_theme_registry();
         let automatic_language = !has_saved_prefs || launcher.preferences.language.trim().is_empty();
@@ -761,6 +754,7 @@ impl Launcher {
         {
             launcher.apply_http_config();
         }
+        launcher.selected_duration_hours = launcher.preferences.durations_in_hours;
         launcher.selected = (!launcher.preferences.last_instance.is_empty())
             .then(|| launcher.preferences.last_instance.clone());
         launcher.reload();
@@ -969,19 +963,6 @@ impl Launcher {
         Some((width as u32, height as u32))
     }
 
-    fn sync_default_window_size(&mut self, ctx: &Context) {
-        if self.preferences.default_window_size_applied {
-            return;
-        }
-        if self
-            .preferences
-            .apply_default_window_size(Self::egui_monitor_pixels(ctx))
-            && Preferences::file_path(&self.store.root).exists()
-        {
-            let _ = self.preferences.write(&self.store.root);
-        }
-    }
-
     fn selected_instance(&self) -> Option<&Instance> {
         let selected = self.selected.as_deref()?;
         self.instances.iter().find(|instance| instance.id == selected)
@@ -990,6 +971,10 @@ impl Launcher {
     fn select(&mut self, id: String) {
         if self.selected.as_ref() != Some(&id) {
             self.selected = Some(id.clone());
+            // Qt formats the instance status on selection. The total in the
+            // other status field is independent and updates on preference save.
+            self.selected_duration_hours = self.settings_backup.as_ref()
+                .unwrap_or(&self.preferences).durations_in_hours;
             if self
                 .inline_rename
                 .as_ref()
@@ -1121,7 +1106,7 @@ impl Launcher {
                 "delete-instance",
                 "Confirm Deletion",
                 format!(
-                    "You are about to delete \"{}\"{shortcuts}.\nThe instance will be sent to your {trash_name} if possible.{linked_warning}\n\nAre you sure?",
+                    "You are about to delete \"{}\"{shortcuts}.\nThe instance will be sent to your {trash_name} if possible. If this fails the instance will be permanently deleted!{linked_warning}\n\nAre you sure?",
                     instance.name
                 ),
             )
@@ -1546,6 +1531,13 @@ impl Launcher {
         })
     }
 
+    // A local account is sufficient on its own. Microsoft accounts still go through preflight.
+    fn has_launch_account(&self) -> bool {
+        self.accounts.iter().any(|account| {
+            account.account_type == auth::AccountType::Offline || account.owns_minecraft()
+        })
+    }
+
     fn can_choose_launch_account(&self, account: &Account) -> bool {
         account.account_type == auth::AccountType::Offline
             || (account.owns_minecraft() && !self.account_runtime_state(account).is_warning())
@@ -1657,8 +1649,6 @@ impl Launcher {
         self.selected_env_var_idx = None;
         self.selected_world_tool_idx = None;
         self.settings_initial_pastebin = None;
-        self.java_test_status = None;
-        self.java_test_ok = true;
         self.java_test_request = None;
         self.pending_settings_modal = None;
         self.java_discovery = JavaDiscovery::default();
@@ -1703,6 +1693,9 @@ impl Launcher {
     }
 
     fn load_loaders(&mut self, ctx: &Context, form: &mut NewForm) {
+        if form.mod_loader == ModLoaderChoice::None {
+            form.chosen_build = None;
+        }
         form.loader_version.clear();
         form.loader_highlight_cleared = false;
         self.request_loader_versions(ctx, form);
@@ -1755,7 +1748,7 @@ impl Launcher {
     }
 
     fn launch_demo(&mut self, instance: Instance, target: Option<LaunchTarget>) {
-        if !self.accounts.iter().any(Account::owns_minecraft) && minecraft::supports_demo(&instance.version) {
+        if !self.has_launch_account() && minecraft::supports_demo(&instance.version) {
             self.prompt_for_accounts(instance, target, LaunchSessionMode::Demo(String::new()));
             return;
         }
@@ -1765,7 +1758,7 @@ impl Launcher {
     fn prompt_for_accounts(&mut self, instance: Instance, target: Option<LaunchTarget>, mode: LaunchSessionMode) {
         let spec = MessageBoxSpec::information(
             "no-accounts", "No Accounts",
-            "In order to play Minecraft, you must have at least one Microsoft account which owns Minecraft logged in. Would you like to open the account manager to add an account now?",
+            "Would you like to open the account manager to add an offline or Microsoft account?",
         )
         .with_buttons([MessageButton::yes(), MessageButton::no()])
         .with_default("yes");
@@ -1778,7 +1771,7 @@ impl Launcher {
         let dialogs::AccountLaunchRequest { instance, target, mode } = request;
         if matches!(mode, LaunchSessionMode::Demo(_)) {
             self.choose_demo_name(instance, target);
-        } else if self.accounts.iter().any(Account::owns_minecraft) {
+        } else if self.has_launch_account() {
             self.launch_with_mode(ctx, instance, target, None, mode);
         } else if self.accounts.iter().any(|a| a.matches_key(&self.preferences.active_account)) {
             self.offer_no_entitlement_demo(instance, target);
@@ -1986,7 +1979,7 @@ impl Launcher {
         });
         if profile.is_none()
             && matches!(mode, LaunchSessionMode::Normal | LaunchSessionMode::Offline(None))
-            && !self.accounts.iter().any(Account::owns_minecraft)
+            && !self.has_launch_account()
         {
             self.prompt_for_accounts(instance, target, mode);
             return;
@@ -2398,6 +2391,7 @@ impl Launcher {
                 Some(Dialog::Settings(_)) => self.new_instance_draft.as_deref_mut(),
                 _ => None,
             };
+            let during_creation = matches!(&event, Event::CreationDownloadFinished(..));
             match event {
                 Event::EditorScoped(id, event) => self.dispatch_editor_event(ctx, id, *event),
                 Event::WorldJoinSupport(instance_id, id, result) => {
@@ -2432,13 +2426,28 @@ impl Launcher {
                         crate::system::launcher_log::job_result("Mod loader version listing", &result);
                         form.loaders_loading = false;
                         match result {
-                            Ok(versions) => {
-                                if !form.loader_highlight_cleared || form.loader_version.is_empty() {
-                                    form.loader_version = versions
-                                        .iter()
-                                        .find(|v| v.recommended)
-                                        .or_else(|| versions.first())
-                                        .map(|v| v.version.clone())
+                            Ok(mut versions) => {
+                                if form.mod_loader == ModLoaderChoice::Quilt {
+                                    versions.sort_by(|a, b| b.release_time.cmp(&a.release_time));
+                                }
+                                if let Some((game, loader, _)) = &form.chosen_build
+                                    && game == &form.version && *loader != form.mod_loader
+                                {
+                                    // Keep the recommendation starred, without making it
+                                    // look like an explicit selection in the other list.
+                                    form.loader_highlight_cleared = true;
+                                    form.loader_version.clear();
+                                } else if let Some((game, loader, build)) = &form.chosen_build
+                                    && game == &form.version && *loader == form.mod_loader
+                                    && versions.iter().any(|v| v.version == *build)
+                                {
+                                    form.loader_version.clone_from(build);
+                                } else if !form.loader_highlight_cleared || form.loader_version.is_empty() {
+                                    form.chosen_build = None;
+                                    let visible = widgets::filter_loader_versions(&versions, &form.loader_search);
+                                    form.loader_version = visible.iter().copied().find(|&i| versions[i].recommended)
+                                        .or_else(|| visible.first().copied())
+                                        .map(|i| versions[i].version.clone())
                                         .unwrap_or_default();
                                 }
                                 form.available_loaders = versions;
@@ -2460,7 +2469,8 @@ impl Launcher {
                             .receive_component_versions(id, result);
                     }
                 }
-                Event::DownloadAllFinished(instance_id, result) => {
+                Event::DownloadAllFinished(instance_id, result)
+                | Event::CreationDownloadFinished(instance_id, result) => {
                     if !self.instance_downloads.remove(&instance_id) {
                         continue;
                     }
@@ -2479,6 +2489,14 @@ impl Launcher {
                     if !aborted {
                         crate::system::launcher_log::job_result("Download All", &result);
                     }
+                    // Prism keeps the published instance even when the optional file download fails.
+                    if during_creation {
+                        if !aborted && let Err(error) = result {
+                            self.show_error_box("Error", MessageBoxIcon::Warning,
+                                format!("Could not download game files: {error:#}"));
+                        }
+                        continue;
+                    }
                     match result {
                         Ok(()) => self.flash = "All instance files downloaded.".into(),
                         Err(_) if aborted => self.flash = "Download aborted.".into(),
@@ -2486,7 +2504,7 @@ impl Launcher {
                     }
                 }
                 Event::ResourceBrowser(ev) => self.receive_resource_browser_event(ctx, ev),
-                Event::ResourceUpdatesChecked(ev) => self.receive_resource_update_event(ev),
+                Event::ResourceUpdatesChecked(ev) => self.receive_resource_update_event(ctx, ev),
                 Event::ResourceUpdateApplied(result) => self.receive_resource_update_applied(result),
                 Event::ResourceImportFinished { kind, result } => self.receive_imported_resource(kind, result),
                 Event::ResourceTabScanned {
@@ -2582,7 +2600,7 @@ impl Launcher {
                 }
                 Event::ModpackInstalled(result) => {
                     crate::system::launcher_log::job_result("Pack installation", &result);
-                    self.finish_modpack_install(result);
+                    self.finish_modpack_install(ctx, result);
                 }
                 Event::PackExported(result) => {
                     crate::system::launcher_log::job_result("Pack export", &result);
@@ -2605,7 +2623,6 @@ impl Launcher {
                 Event::JavaTestFinished(id, ok, status) => {
                     if self.java_test_request == Some(id) {
                         self.java_test_request = None;
-                        self.java_test_ok = ok;
                         if matches!(self.dialog, Some(Dialog::Settings(_))) {
                             let (title, icon) = if ok {
                                 ("Java test success", MessageBoxIcon::Information)
@@ -2620,7 +2637,6 @@ impl Launcher {
                                 state: MessageBoxState::default(),
                             });
                         }
-                        self.java_test_status = Some(status);
                     } else {
                         self.editor_page_state
                             .settings_page
@@ -2732,12 +2748,11 @@ impl Launcher {
                         self.flash = "Skin import cancelled.".into();
                     } else if let Some(error) = err {
                         let text = format!("{error:#}");
-                        let title = if text.contains("Invalid skin URL") {
-                            "Invalid url"
+                        if text.contains("Invalid skin URL") {
+                            self.show_error_box("Invalid url", MessageBoxIcon::Critical, tr("Invalid url").into_owned());
                         } else {
-                            "URL is not a valid skin"
-                        };
-                        self.show_error_box(title, MessageBoxIcon::Critical, text);
+                            self.show_error_box("URL is not a valid skin", MessageBoxIcon::Critical, text);
+                        }
                     }
                     ctx.request_repaint();
                 }
@@ -2767,7 +2782,11 @@ impl Launcher {
                         self.show_error_box(
                             "Username not found",
                             MessageBoxIcon::Critical,
-                            format!("{error:#}"),
+                            if error.to_string().starts_with("Unable to find Minecraft user") {
+                                tr_args("Unable to find the skin for '%1'\n because: %2.", &[&username, &tr("failed to download skin")])
+                            } else {
+                                format!("{error:#}")
+                            },
                         );
                     }
                     ctx.request_repaint();
@@ -2914,6 +2933,9 @@ impl Launcher {
                             .as_ref()
                             .is_some_and(|s| s.progress.is_cancelled());
                     self.clear_active_progress();
+                    if !imported.is_empty() && matches!(kind, WorldTaskKind::Copy) {
+                        self.editor_page_state.worlds_page.clear_after_copy(&saves_dir);
+                    }
                     if !imported.is_empty() || !aborted {
                         self.editor_tab_caches.mark_worlds_dirty(&saves_dir, false);
                         self.editor_page_state.worlds_page.invalidate();
@@ -3246,7 +3268,13 @@ impl Launcher {
                         && !cancelled
                     {
                         self.flash = "Launch failed.".into();
-                        self.show_error(error);
+                        let reported_in_log = same_profile && error.is::<minecraft::MissingJava>()
+                            && (self.native_editor_log_open(&instance) || matches!(
+                                &self.dialog, Some(Dialog::Edit(inst, EditPage::Log, _)) if inst.id == instance
+                            ));
+                        if !reported_in_log {
+                            self.show_error(error);
+                        }
                     }
                     if let Some(status) = &self.standalone_exit && !self.any_launch_active() {
                         status.store(i32::from(failed || cancelled), Ordering::Relaxed);
@@ -3528,8 +3556,6 @@ impl Launcher {
                 self.action_item(ui, "Kill", Action::Kill);
                 ui.separator();
                 self.action_item(ui, "Edit...", Action::Edit);
-                self.action_item(ui, "Rename", Action::Rename);
-                self.action_item(ui, "Change Icon...", Action::Icon);
                 self.action_item(ui, "Change Group...", Action::Group);
                 self.instance_folder_submenu(ui);
                 let can_export = self.enabled(Action::Export);
@@ -3548,7 +3574,7 @@ impl Launcher {
                 self.action_item(ui, "Create Shortcut", Action::Shortcut);
                 ui.separator();
                 self.action_item(ui, "Settings...", Action::Settings);
-                if self.menu_item_with_shortcut(ui, false, "Close Window", if cfg!(target_os = "macos") { "⌘W" } else { "Ctrl+W" }).clicked() {
+                if self.menu_item_with_shortcut(ui, false, "Close Window", if cfg!(target_os = "macos") { "⌘W" } else if cfg!(windows) { "Ctrl+F4" } else { "Ctrl+W" }).clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
@@ -3556,22 +3582,13 @@ impl Launcher {
                 self.action_item(ui, "Undo Last Instance Deletion", Action::Restore)
             });
             ui.menu_button(tr("View"), |ui| {
-                if widgets::menu_item_button(ui, true, "Show Launcher Toolbar").clicked() {
-                    self.preferences.show_menu_bar = false;
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        self.temporary_menu_bar = false;
-                    }
-                    self.save_preferences();
-                    ui.close_menu();
-                }
-                ui.menu_button(tr("Theme"), |ui| {
+                ui.menu_button(tr("Themes"), |ui| {
                     let active_id = self.active_theme.id.clone();
                     let os_dark = self.os_dark_mode(ui.ctx());
                     let descriptors = self.theme_registry.descriptors().to_vec();
                     for desc in descriptors {
                         let selected = desc.id == active_id;
-                        let mut resp = ui.selectable_label(selected, self.theme_registry.display_name(&desc));
+                        let mut resp = ui.radio(selected, self.theme_registry.display_name(&desc));
                         if !desc.tooltip.is_empty() {
                             resp = resp.on_hover_text(tr(&desc.tooltip));
                         }
@@ -3587,16 +3604,6 @@ impl Launcher {
                     }
                 });
                 ui.separator();
-                if self.menu_check_item(ui, "News Toolbar", self.preferences.show_news_toolbar).clicked() {
-                    self.preferences.show_news_toolbar = !self.preferences.show_news_toolbar;
-                    self.save_preferences();
-                    ui.close_menu();
-                }
-                if self.menu_check_item(ui, "Instance Toolbar", !self.preferences.hide_instance_toolbar).clicked() {
-                    self.preferences.hide_instance_toolbar = !self.preferences.hide_instance_toolbar;
-                    self.save_preferences();
-                    ui.close_menu();
-                }
                 if self.menu_check_item(ui, "Status Bar", !self.preferences.hide_status).clicked() {
                     self.preferences.hide_status = !self.preferences.hide_status;
                     self.save_preferences();
@@ -3635,7 +3642,12 @@ impl Launcher {
         let shortcut = match action {
             Action::Delete => "Del, Backspace",
             Action::Restore if !cfg!(target_os = "macos") => "Ctrl+Z",
-            Action::Settings => if cfg!(target_os = "macos") { "⌘," } else { "Ctrl+," },
+            Action::Settings if cfg!(target_os = "macos") => "⌘,",
+            Action::New if !cfg!(target_os = "macos") => "Ctrl+N",
+            Action::Kill if !cfg!(target_os = "macos") => "Ctrl+K",
+            Action::Edit if !cfg!(target_os = "macos") => "Ctrl+I",
+            Action::Group if !cfg!(target_os = "macos") => "Ctrl+G",
+            Action::Copy if !cfg!(target_os = "macos") => "Ctrl+D",
             _ => "",
         };
         let font = FontId::proportional(13.0);
@@ -3695,7 +3707,7 @@ impl Launcher {
             }
         }
         let text_color = if !enabled {
-            ui.visuals().widgets.noninteractive.fg_stroke.color
+            ui.visuals().text_color().gamma_multiply(0.45)
         } else if resp.hovered() {
             ui.visuals().strong_text_color()
         } else {
@@ -3804,7 +3816,8 @@ impl Launcher {
             return false;
         }
         match action {
-            Action::New | Action::Settings | Action::Accounts | Action::Restore => true,
+            Action::New | Action::Settings | Action::Accounts => true,
+            Action::Restore => self.store.has_instance_deletion(),
             Action::Kill => self.selected_instance().is_some_and(|instance| self.is_instance_running(instance)),
             Action::Launch => {
                 !self.launch_preparation_active()
@@ -3918,14 +3931,14 @@ impl Launcher {
         let width = compact_menu_width(
             ui,
             &[
-                "Launcher Root",
+                "Launcher Data",
                 "Launcher Logs",
                 "Instances",
-                "Templates",
+                "Instance Template",
                 "Instance Icons",
-                "Central Mods",
+                "Mods (Quick Access)",
                 "Skins",
-                "Java",
+                "Auto Downloaded Java",
                 "Widget Themes",
                 "Icon Themes",
             ],
@@ -3933,7 +3946,7 @@ impl Launcher {
         ui.set_width(width);
         ui.set_max_width(width);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        if self.folder_item(ui, "viewfolder", "Launcher Root").clicked() {
+        if self.folder_item(ui, "viewfolder", "Launcher Data").clicked() {
             self.open(&self.store.root.clone());
             ui.close_menu();
         }
@@ -3950,7 +3963,7 @@ impl Launcher {
         }
         let template = self.instance_template_directory();
         if ui.add_enabled_ui(template.is_some(), |ui| {
-            self.folder_item(ui, "viewfolder", "Templates").clicked()
+            self.folder_item(ui, "viewfolder", "Instance Template").clicked()
         }).inner && let Some(directory) = template {
             if let Err(error) = fs::create_dir_all(&directory) {
                 self.show_error(error.into());
@@ -3964,7 +3977,7 @@ impl Launcher {
             self.open_configured_folder(&folder, "icons");
             ui.close_menu();
         }
-        if self.folder_item(ui, "centralmods", "Central Mods").clicked() {
+        if self.folder_item(ui, "centralmods", "Mods (Quick Access)").clicked() {
             let folder = self.preferences.mods_folder.clone();
             self.open_configured_folder(&folder, "mods");
             ui.close_menu();
@@ -3974,7 +3987,7 @@ impl Launcher {
             self.open_configured_folder(&folder, "skins");
             ui.close_menu();
         }
-        if self.folder_item(ui, "viewfolder", "Java").clicked() {
+        if self.folder_item(ui, "viewfolder", "Auto Downloaded Java").clicked() {
             let folder = self.preferences.auto_java_folder.clone();
             self.open_configured_folder(&folder, "java");
             ui.close_menu();
@@ -4071,11 +4084,8 @@ impl Launcher {
             ui.visuals().text_color()
         };
         if checked {
-            let p1 = pos2(rect.left() + 6.0, rect.center().y);
-            let p2 = pos2(rect.left() + 9.0, rect.center().y + 3.0);
-            let p3 = pos2(rect.left() + 14.0, rect.center().y - 3.0);
-            ui.painter().line_segment([p1, p2], Stroke::new(1.3_f32, text_color));
-            ui.painter().line_segment([p2, p3], Stroke::new(1.3_f32, text_color));
+            let backdrop = egui::Rect::from_center_size(pos2(rect.left() + 26.0, rect.center().y), vec2(22.0,22.0));
+            ui.painter().rect_filled(backdrop, 3.0, ui.visuals().selection.bg_fill);
         }
         let icon_rect = egui::Rect::from_min_size(
             pos2(rect.left() + 18.0, rect.center().y - 8.0),
@@ -4232,7 +4242,7 @@ impl Launcher {
                 self.versions.clear();
                 self.news_articles.clear();
                 self.news_checked = false;
-                self.flash = "Metadata cache cleared.".into();
+                self.flash.clear();
             }
             Err(error) => self.show_error_box(
                 "Error",
@@ -4243,19 +4253,20 @@ impl Launcher {
     }
 
     fn help_menu(&mut self, ui: &mut Ui, include_update_action: bool) {
+        let about = tr_args("About %1", &[crate::build_config::APP_DISPLAY_NAME]);
         let width = compact_menu_width(
             ui,
             &[
                 "Check for Updates…",
                 "Clear Metadata Cache",
                 "Report a Bug or Suggest a Feature",
-                "View Log",
+                "View logs",
                 "Matrix Space",
                 "Discord Guild",
-                "Reddit",
+                "Subreddit",
                 "More News...",
                 "Prism Launcher Wiki",
-                "About Prism Launcher (Rust)",
+                &about,
             ],
         );
         ui.set_width(width);
@@ -4271,7 +4282,7 @@ impl Launcher {
             ui.ctx().open_url(egui::OpenUrl::new_tab(url));
             ui.close_menu();
         }
-        if self.menu_action(ui, Some("log"), "View Log").clicked() {
+        if self.menu_action(ui, Some("log"), "View logs").clicked() {
             self.open_launcher_logs();
             ui.close_menu();
         }
@@ -4290,7 +4301,7 @@ impl Launcher {
             menu_separator(ui);
         }
         if self.menu_action(ui, Some("news"), "More News...").clicked() {
-            ui.ctx().open_url(egui::OpenUrl::new_tab(endpoints::news_page()));
+            self.dialog = Some(Dialog::News { selected: 0, show_articles: true });
             ui.close_menu();
         }
         if include_update_action && endpoints::updater_releases_api().is_ok()
@@ -4301,20 +4312,12 @@ impl Launcher {
             self.trigger_manual_update_check(ui.ctx());
             ui.close_menu();
         }
-        if endpoints::updater_releases_api().is_ok()
-            && ui.add_enabled_ui(self.updater.can_check(), |ui| {
-                self.menu_action(ui, Some("checkupdate"), "Choose Launcher Version…")
-            }).inner.clicked()
-        {
-            self.trigger_version_picker(ui.ctx());
-            ui.close_menu();
-        }
         if self.menu_action(ui, Some("help"), "Prism Launcher Wiki").clicked() {
             ui.ctx().open_url(egui::OpenUrl::new_tab(WIKI));
             ui.close_menu();
         }
         menu_separator(ui);
-        if self.menu_action(ui, Some("about"), "About Prism Launcher (Rust)").clicked() {
+        if self.menu_action(ui, Some("about"), &about).clicked() {
             self.dialog = Some(Dialog::About(AboutTab::About));
             ui.close_menu();
         }
@@ -4431,7 +4434,6 @@ impl Launcher {
                 if update_btn.clicked() {
                     self.trigger_manual_update_check(ui.ctx());
                 }
-
                 ui.allocate_ui_with_layout(
                     vec2(ui.available_width(), TOOLBAR_ROW_HEIGHT),
                     Layout::right_to_left(Align::Center),
@@ -4626,7 +4628,7 @@ impl Launcher {
                     ("status-bad", "Kill", Action::Kill, false),
                     ("settings", "Edit", Action::Edit, false),
                     ("tag", "Change Group", Action::Group, false),
-                    ("viewfolder", "Folder", Action::Folder, true),
+                    ("viewfolder", "Folder", Action::Folder, !cfg!(windows)),
                     ("export", "Export", Action::Export, true),
                     ("copy", "Copy", Action::Copy, false),
                     ("delete", "Delete", Action::Delete, false),
@@ -4724,7 +4726,7 @@ impl Launcher {
                 key: "viewfolder",
                 label: "Folder",
                 action: Action::Folder,
-                is_dropdown: true,
+                is_dropdown: !cfg!(windows),
                 use_instance_icon: false,
             },
             HorzEntry::Action {
@@ -4978,7 +4980,13 @@ impl Launcher {
 
         let selected_profiler = instance.profiler().unwrap_or_default();
         for (key, label) in [("", "No Profiler"), ("generic", "Generic"), ("jprofiler", "JProfiler"), ("jvisualvm", "VisualVM")] {
-            let available = self.preferences.configured_profiler(key);
+            // Match External Tools for picker availability. Launch preflight
+            // still validates the attach executable and its configured port.
+            let available = if key == "jprofiler" {
+                settings_dialog::validate_profiler_path("JProfiler", &self.preferences.jprofiler_path)
+            } else {
+                self.preferences.configured_profiler(key).map(|_| ()).map_err(|error| error.to_string())
+            };
             let mut response = ui.add_enabled_ui(available.is_ok(), |ui| {
                 self.menu_item_with_shortcut(ui, selected_profiler == key, label, "")
             }).inner;
@@ -5023,6 +5031,11 @@ impl Launcher {
     }
 
     fn instance_folder_submenu(&mut self, ui: &mut Ui) {
+        // The audited Windows 12.0.0 release exposes only the root folder action.
+        if cfg!(windows) {
+            self.action_item(ui, "Folder", Action::Folder);
+            return;
+        }
         ui.add_enabled_ui(self.enabled(Action::Folder), |ui| {
             let menu = ui.menu_button("", |ui| self.instance_action_menu(ui, Action::Folder));
             self.paint_submenu_label(ui, &menu.response, menu.inner.is_some(), Some("viewfolder"), None, "Folder");
@@ -5117,7 +5130,7 @@ impl Launcher {
                                 localization::statusbar(
                                     &instance,
                                     self.preferences.show_time_spent,
-                                    self.preferences.durations_in_hours,
+                                    self.selected_duration_hours,
                                 )
                             } else {
                                 tr("No instance selected").into_owned()
@@ -5175,12 +5188,12 @@ impl Launcher {
                     let headline_width = (width - more_width - ui.spacing().item_spacing.x).max(0.0);
                     let headline = icon_button(ui, &self.artwork, "news", &news.title, vec2(headline_width, 24.0), 16.0);
                     if headline.clicked() {
-                        self.dialog = Some(Dialog::News { selected: 0, show_articles: false });
+                        self.dialog = Some(Dialog::News { selected: 0, show_articles: true });
                     }
                     headline.context_menu(|ui| self.toolbar_context_menu(ui));
                     let more = icon_button(ui, &self.artwork, "news", "More News", vec2(more_width, 24.0), 16.0);
                     if more.clicked() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(endpoints::news_page()));
+                        self.dialog = Some(Dialog::News { selected: 0, show_articles: true });
                     }
                     more.context_menu(|ui| self.toolbar_context_menu(ui));
                 } else if self.news_failed {
@@ -5321,6 +5334,11 @@ impl Launcher {
                                                 }
                                                 Ok(()) => {
                                                     self.collapsed.insert(group.clone());
+                                                    if self.selected_instance().is_some_and(|item| item.group == *group) {
+                                                        self.selected = None;
+                                                        self.inline_rename = None;
+                                                        self.grid_focus_scroll = None;
+                                                    }
                                                 }
                                                 Err(error) => self.show_error(error.context("Saving group visibility")),
                                             }
@@ -5439,27 +5457,20 @@ impl Launcher {
         } else {
             (tile_width - 6.0).max(1.0)
         };
-        let tile_bounds = egui::Rect::from_min_size(
-            ui.next_widget_position(),
-            vec2(tile_width, ICON_HEIGHT + LABEL_HEIGHT),
+        // Measure even offscreen labels so wrapped rows keep their height while scrolling.
+        let mut layout = egui::text::LayoutJob::simple(
+            display_name.to_owned(),
+            egui::TextStyle::Body.resolve(ui.style()),
+            Color32::PLACEHOLDER,
+            wrap_width,
         );
-        let name = (renaming || ui.is_rect_visible(tile_bounds)).then(|| {
-            let mut layout = egui::text::LayoutJob::simple(
-                display_name.to_owned(),
-                egui::TextStyle::Body.resolve(ui.style()),
-                Color32::PLACEHOLDER,
-                wrap_width,
-            );
-            layout.halign = Align::Center;
-            if !renaming {
-                layout.wrap.max_rows = 1;
-                layout.wrap.break_anywhere = true;
-                layout.wrap.overflow_character = Some('…');
-            }
-            ui.fonts(|fonts| fonts.layout_job(layout))
-        });
-        let label_height = name.as_ref().filter(|name| renaming && name.rows.len() > 1)
-            .map_or(LABEL_HEIGHT, |name| (name.size().y + 6.0).max(LABEL_HEIGHT));
+        layout.halign = Align::Center;
+        let name = ui.fonts(|fonts| fonts.layout_job(layout));
+        let label_height = if name.rows.len() > 1 {
+            (name.size().y + 6.0).max(LABEL_HEIGHT)
+        } else {
+            LABEL_HEIGHT
+        };
         let (_, rect) = ui.allocate_space(vec2(tile_width, ICON_HEIGHT + label_height));
         if renaming
             && let Some(rename) = &mut self.inline_rename
@@ -5498,7 +5509,7 @@ impl Launcher {
         let mut committed_rename: Option<String> = None;
         // Tiles scrolled out of view are still registered above (so keyboard focus keeps
         // working) but are not painted, which also avoids decoding their icons.
-        if let Some(name) = name {
+        if renaming || ui.is_rect_visible(rect) {
             // Drawing the tile contents must not advance the grid cursor a second time.
             let mut content = ui.new_child(
                 egui::UiBuilder::new()
@@ -6398,7 +6409,6 @@ impl Launcher {
         } else {
             egui::SystemTheme::Light
         });
-        self.sync_default_window_size(ctx);
         #[cfg(target_os = "macos")]
         self.process_mac_open_events(ctx);
         self.process_forwarded_startup(ctx);
@@ -6419,6 +6429,23 @@ impl Launcher {
         if self.setup_wizard.is_some() {
             if !ctx.input(|input| input.viewport().close_requested()) {
                 self.tick_updater(ctx);
+            }
+            if self.msa_login.is_some() && !ctx.input(|input| input.viewport().close_requested()) {
+                // Keep wizard state, but never draw the setup form behind the login.
+                let separate = self.prefer_detached_dialogs() && !ctx.embed_viewports();
+                if separate {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                }
+                if !self.show_msa_login_dialog_layered(ctx, true) {
+                    self.show_error_dialog(ctx);
+                }
+                if self.msa_login.is_none() {
+                    if separate {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    }
+                    ctx.request_repaint();
+                }
+                return;
             }
             match self.show_setup_wizard(ctx) {
                 WizardOutcome::Active => {
@@ -6662,6 +6689,45 @@ impl Launcher {
 
     fn prefer_detached_dialogs(&self) -> bool {
         self.standalone_exit.is_some() || self.preferences.detach_dialogs
+    }
+
+    fn download_created_instance(&mut self, ctx: &Context, instance: &Instance) {
+        if self.preferences.download_game_files {
+            self.begin_instance_file_download(ctx, instance, true);
+        }
+    }
+
+    fn begin_instance_file_download(&mut self, ctx: &Context, instance: &Instance, during_creation: bool) {
+        if !self.instance_downloads.insert(instance.id.clone()) {
+            return;
+        }
+        let status = if during_creation {
+            "Downloading game files".to_owned()
+        } else {
+            self.flash = "Downloading instance files…".into();
+            format!("Downloading files for {}...", instance.name)
+        };
+        let progress = self.begin_active_progress(ctx, "Please wait...", status);
+        if during_creation {
+            progress.set_abort_label("Skip");
+        }
+        progress.set_abortable(true, true);
+        self.active_download_all_instance = Some(instance.id.clone());
+        let cancel = progress.cancelled_arc();
+        let workers = self.preferences.concurrent_downloads as usize;
+        let (root, inst, tx, ctx) = (self.store.root.clone(), instance.clone(), self.tx.clone(), ctx.clone());
+        thread::spawn(move || {
+            let result = run_guarded(|| minecraft::download_instance_files_with_progress(
+                &root, &inst, &cancel, workers, |_| {}, Some(&progress),
+            ));
+            let event = if during_creation {
+                Event::CreationDownloadFinished(inst.id, result)
+            } else {
+                Event::DownloadAllFinished(inst.id, result)
+            };
+            let _ = tx.send(event);
+            ctx.request_repaint();
+        });
     }
 
     pub(in crate::ui) fn begin_active_progress(

@@ -734,17 +734,7 @@ impl Launcher {
         let mut keep = true;
         match &mut modal {
             ScreenshotsModal::ConfirmDelete(paths, msg_state) => {
-                let trash_name = trash_display_name();
-                let text = if paths.len() == 1 {
-                    format!(
-                        "You are about to delete the selected screenshot.\nThis screenshot will be sent to your {trash_name} if possible - if not it will be permanently deleted!\n\nAre you sure?"
-                    )
-                } else {
-                    format!(
-                        "You are about to delete {} screenshots.\nThese screenshots will be sent to your {trash_name} if possible - if not they will be permanently deleted!\n\nAre you sure?",
-                        paths.len()
-                    )
-                };
+                let text = screenshot_delete_warning(paths.len());
                 let spec = MessageBoxSpec::warning(
                     "screenshots_confirm_delete",
                     "Confirm Deletion",
@@ -917,6 +907,20 @@ impl Launcher {
     }
 }
 
+fn screenshot_delete_warning(count: usize) -> String {
+    let trash_name = trash_display_name();
+    if count == 1 {
+        format!(
+            "You are about to delete the selected screenshot.\nThis screenshot will be sent to your {trash_name} if possible - if not it will be permanently deleted!\n\nAre you sure?"
+        )
+    } else {
+        format!(
+            "You are about to delete {} screenshots.\nThese screenshots will be sent to your {trash_name} if possible - if not they will be permanently deleted!\n\nAre you sure?",
+            count
+        )
+    }
+}
+
 fn rename_screenshot(source: &Path, destination: &Path, stem: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         !matches!(stem, "." | "..")
@@ -1043,6 +1047,17 @@ fn elide_center(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_warning_explains_trash_and_permanent_fallback() {
+        let location = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
+        assert_eq!(screenshot_delete_warning(1), format!(
+            "You are about to delete the selected screenshot.\nThis screenshot will be sent to your {location} if possible - if not it will be permanently deleted!\n\nAre you sure?"
+        ));
+        assert_eq!(screenshot_delete_warning(3), format!(
+            "You are about to delete 3 screenshots.\nThese screenshots will be sent to your {location} if possible - if not they will be permanently deleted!\n\nAre you sure?"
+        ));
+    }
 
     #[test]
     fn screenshot_recheck_prunes_missing_selection_and_tracks_same_length_edits() -> anyhow::Result<()> {

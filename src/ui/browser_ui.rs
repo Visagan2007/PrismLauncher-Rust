@@ -312,15 +312,26 @@ pub(super) fn search_input(ui: &mut Ui, search: &mut String, width: f32, hint: &
             ui.set_width(inner_w);
             ui.set_max_width(inner_w);
             ui.set_height(17.0);
-            response = Some(
-                ui.add(
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let clear = !search.is_empty() && inner_w >= 42.0;
+                let edit_width = if clear { inner_w - 18.0 } else { inner_w };
+                let mut edit = ui.add(
                     egui::TextEdit::singleline(search)
                         .frame(false)
                         .margin(Margin::ZERO)
-                        .desired_width(inner_w)
+                        .desired_width(edit_width)
                         .hint_text(hint),
-                ),
-            );
+                );
+                if clear && ui.add_sized([18.0, 17.0], egui::Button::new("×").frame(false))
+                    .on_hover_text(super::localization::tr("Clear")).clicked()
+                {
+                    search.clear();
+                    edit.mark_changed();
+                    edit.request_focus();
+                }
+                response = Some(edit);
+            });
         });
     response.expect("search input renders text edit")
 }

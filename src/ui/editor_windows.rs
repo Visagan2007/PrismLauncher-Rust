@@ -30,8 +30,6 @@ struct EditorState {
     editor_other_log_confirm_delete_one: Option<(PathBuf, MessageBoxState)>,
     log_upload_in_flight: bool,
     editor_page_state: EditInstanceState,
-    java_test_status: Option<String>,
-    java_test_ok: bool,
     java_test_request: Option<u64>,
     java_discovery: JavaDiscovery,
     managed_java_install: ManagedJavaInstall,
@@ -71,8 +69,6 @@ impl EditorState {
             editor_other_log_confirm_delete_one,
             log_upload_in_flight,
             editor_page_state,
-            java_test_status,
-            java_test_ok,
             java_test_request,
             java_discovery,
             managed_java_install,
@@ -165,7 +161,6 @@ impl Launcher {
             editor_log_color_lines: true,
             editor_other_log_wrap_lines: true,
             editor_other_log_color_lines: true,
-            java_test_ok: true,
             ..Default::default()
         };
         self.native_editors.insert(

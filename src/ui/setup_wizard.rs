@@ -154,6 +154,7 @@ struct JavaDraft {
     autodetect: bool,
     autodownload: bool,
     initialized: bool,
+    select_detected: bool,
     is_32bit: bool,
     status: WizardJavaStatus,
     request: Option<JavaProbeRequest>,
@@ -174,6 +175,7 @@ impl JavaDraft {
             autodetect: !returning_to_manual || prefs.autodetect_java,
             autodownload: downloader_enabled && !returning_to_manual,
             initialized: false,
+            select_detected: true,
             is_32bit: false,
             status: WizardJavaStatus::NotSet,
             request: None,
@@ -648,12 +650,7 @@ impl Launcher {
                                     WizardPage::Language => {
                                         let width = ui.available_width();
                                         let spacing = if width < 420.0 { 32.0 } else { 16.0 };
-                                        self.render_language_selector(
-                                            ui,
-                                            width,
-                                            height - spacing,
-                                            false,
-                                        );
+                                        self.render_language_selector(ui, width, height - spacing);
                                     }
                                     WizardPage::Java => {
                                         self.render_wizard_java_page(ui, &mut wizard, height)
@@ -721,7 +718,10 @@ impl Launcher {
             WizardAction::Refresh => {
                 match page {
                     WizardPage::Language => self.localization.refresh(),
-                    WizardPage::Java if !wizard.java.autodownload => self.start_java_discovery(ctx),
+                    WizardPage::Java if !wizard.java.autodownload => {
+                        wizard.java.select_detected = true;
+                        self.start_java_discovery(ctx);
+                    }
                     _ => {}
                 }
                 WizardOutcome::Active
@@ -910,20 +910,16 @@ impl Launcher {
             let by_enter = ui
                 .horizontal(|ui| {
                     ui.label(tr("Username:"));
-                    let input = ui.add(
-                        egui::TextEdit::singleline(&mut draft.username)
-                            .desired_width(ui.available_width()),
+                    let input = super::dialogs::player_name_edit(
+                        ui, &mut draft.username, draft.allow_invalid, &mut draft.focus_username,
                     );
-                    if std::mem::take(&mut draft.focus_username) {
-                        input.request_focus();
-                    }
                     pressed_enter(ui, &input)
                 })
                 .inner;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let cancel = ui.button(tr("Cancel")).clicked();
                 let add = ui
-                    .add_enabled(draft.valid_name(), egui::Button::new(tr("Add")))
+                    .add_enabled(draft.valid_name(), egui::Button::new(tr("OK")))
                     .clicked();
                 (add || by_enter, cancel)
             })
@@ -1033,6 +1029,14 @@ impl Launcher {
         if matches!(self.java_discovery, JavaDiscovery::Idle) {
             self.start_java_discovery(ui.ctx());
         }
+        if java.select_detected && let JavaDiscovery::Finished(result) = &self.java_discovery {
+            java.select_detected = false;
+            if java.path.trim().is_empty()
+                && let Some(runtime) = result.as_ref().ok().and_then(|rows| rows.first()).cloned()
+            {
+                self.select_wizard_java(ui.ctx(), java, &runtime);
+            }
+        }
         if was_automatic && !java.path.trim().is_empty() {
             self.start_wizard_java_probe(ui.ctx(), java);
         }
@@ -1052,7 +1056,7 @@ impl Launcher {
         if ui.button(tr("Download Java")).clicked() {
             self.managed_java_install.open = true;
         }
-        self.managed_java_controls(ui);
+        self.managed_java_dialog(ui.ctx(), ui.is_enabled());
 
         let used_height = ui.cursor().top() - body_top;
         let table_height = (height - used_height - 66.0).max(100.0);
@@ -1070,6 +1074,7 @@ impl Launcher {
             let input =
                 ui.add(egui::TextEdit::singleline(&mut java.path).desired_width(path_width));
             if input.changed() {
+                java.select_detected = false;
                 if path_looks_like_java(&java.path) {
                     self.start_wizard_java_probe(ui.ctx(), java);
                 } else {
@@ -1081,7 +1086,7 @@ impl Launcher {
                     .set_title("Find Java executable")
                     .pick_file()
             {
-                java.path = file.to_string_lossy().into_owned();
+                java.path = super::widgets::display_path(&file);
                 self.start_wizard_java_probe(ui.ctx(), java);
             }
             let status_icon = if java.memory_dirty_at.is_some() {
@@ -1152,13 +1157,11 @@ impl Launcher {
                 }
             }
             JavaDiscovery::Finished(Err(error)) => Some(error.as_str()),
-            JavaDiscovery::Cancelled => Some("Java detection cancelled."),
         };
 
         let width = ui.available_width();
         let headers = [
             ("Version", width * 0.19),
-            ("Vendor", width * 0.21),
             ("Architecture", (width * 0.17).max(78.0)),
             ("Path", 0.0),
         ];
@@ -1177,8 +1180,8 @@ impl Launcher {
             },
             |ui, index, width| {
                 let runtime = visible[index];
-                let path = runtime.path.to_string_lossy();
-                let selected = runtime.path == Path::new(java.path.trim());
+                let path = super::widgets::display_path(&runtime.path);
+                let selected = Path::new(&path) == Path::new(java.path.trim());
                 let (rect, response) = ui.allocate_exact_size(vec2(width, 22.0), Sense::click());
                 let fill = if selected {
                     highlight
@@ -1198,7 +1201,6 @@ impl Launcher {
                 let mut left = rect.left();
                 for ((_, width), value) in headers.iter().zip([
                     runtime.version.as_str(),
-                    &runtime.vendor,
                     &runtime.arch,
                     &path,
                 ]) {
@@ -1230,7 +1232,7 @@ impl Launcher {
     }
 
     fn select_wizard_java(&mut self, ctx: &Context, java: &mut JavaDraft, runtime: &JavaRuntime) {
-        java.path = runtime.path.to_string_lossy().into_owned();
+        java.path = super::widgets::display_path(&runtime.path);
         self.start_wizard_java_probe(ctx, java);
         java.is_32bit = !runtime_is_64bit(runtime);
     }
@@ -1377,6 +1379,45 @@ mod tests {
                 .collect::<Vec<_>>(),
             [true, true, false, false]
         );
+    }
+
+    #[test]
+    fn wizard_manual_java_selects_first_detected_path_and_keeps_manual_input() -> anyhow::Result<()> {
+        use super::super::{Store, shell_tests::find_label_recursive};
+        let temp = tempfile::tempdir()?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, Store::new(temp.path().into())?);
+        launcher.preferences.setup_completed = true;
+        launcher.preferences.autodownload_java = false;
+        launcher.init_setup_wizard_for_startup(&ctx);
+        let mut wizard = launcher.setup_wizard.take().unwrap();
+        wizard.java.path.clear();
+        wizard.java.autodownload = false;
+        let path = temp.path().canonicalize()?.join("bin/javaw.exe");
+        let expected = super::super::widgets::display_path(&path);
+        let runtime = JavaRuntime {
+            path, version: "21.0.13".into(), major_version: 21, arch: "amd64".into(), vendor: "Test Vendor".into(),
+        };
+        launcher.java_discovery = JavaDiscovery::Finished(Ok(vec![
+            runtime.clone(), JavaRuntime { path: "javaw".into(), ..runtime }
+        ]));
+        let frame = |launcher: &mut Launcher, wizard: &mut SetupWizardState| ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 620.0))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| launcher.render_wizard_java_page(ui, wizard, 550.0));
+        });
+        let _ = frame(&mut launcher, &mut wizard);
+        let out = frame(&mut launcher, &mut wizard);
+        assert_eq!(wizard.java.path, expected);
+        find_label_recursive(&out, "javaw")?;
+        find_label_recursive(&out, "Architecture")?;
+        assert!(find_label_recursive(&out, "Vendor").is_err());
+        wizard.java.path = "manual".into();
+        wizard.java.select_detected = true;
+        let _ = frame(&mut launcher, &mut wizard);
+        assert_eq!(wizard.java.path, "manual");
+        Ok(())
     }
 
     #[test]

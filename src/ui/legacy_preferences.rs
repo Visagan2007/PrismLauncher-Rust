@@ -249,7 +249,6 @@ fn import_launcher(native: &mut Map<String, Value>, legacy: &BTreeMap<&str, Stri
             .filter(|&size| size > 0);
         insert(native, field, &aliases, Some(size.unwrap_or(default)));
     }
-    insert(native, "default_window_size_applied", &[], Some(true));
 
     let command_keys = [
         "PreLoadCommand",
@@ -433,7 +432,7 @@ InstanceDir=ignore-this-section
         assert!(!prefs.autodetect_java && !prefs.autodownload_java);
         assert_eq!(prefs.min_mb, Some(768));
         assert_eq!(prefs.max_mb, Some(3072));
-        assert!(prefs.default_window_size_applied && prefs.start_maximized);
+        assert!(prefs.start_maximized);
         assert_eq!((prefs.window_width, prefs.window_height), (854, 480));
         assert!(prefs.custom_commands_enabled);
         assert_eq!(prefs.pre_launch_cmd, "tool --flag \"keep spaces\"");

@@ -192,9 +192,6 @@ impl FtbAppBrowser {
                     {
                         self.selected = None;
                     }
-                    if packs.is_empty() {
-                        ui.weak(tr("No FTB App instances found."));
-                    }
                     super::browser_ui::show_project_rows(ui, packs.len(), |ui, rows| {
                         for row_idx in rows {
                             let pack = packs[row_idx];
@@ -202,24 +199,17 @@ impl FtbAppBrowser {
                                 .icons
                                 .get(&pack.path)
                                 .and_then(Request::ready)
-                                .and_then(Option::as_ref)
-                                .map(|texture| {
-                                    egui::Image::new((texture.id(), egui::vec2(42.0, 42.0)))
-                                });
-                            let text = format!(
-                                "{}\n{} · {}",
-                                pack.name, tr_args("Minecraft %1", &[&pack.minecraft]), pack.version
-                            );
-                            let row = ui
-                                .push_id(&pack.path, |ui| {
-                                    ui.add_sized(
-                                        [ui.available_width(), 58.0],
-                                        egui::Button::opt_image_and_text(icon, Some(text.into()))
-                                            .selected(self.selected.as_deref() == Some(&pack.path))
-                                            .truncate(),
-                                    )
-                                })
-                                .inner;
+                                .and_then(Option::as_ref);
+                            let subtitle = tr_args("Minecraft %1", &[&pack.minecraft]);
+                            let row = ui.push_id(&pack.path, |ui| {
+                                super::ProjectItem::new(
+                                    &pack.name, &subtitle, icon, egui::vec2(48.0, 48.0),
+                                    self.selected.as_deref() == Some(&pack.path),
+                                )
+                                .with_alternate_row(row_idx % 2 == 1)
+                                .with_sharp_selection(true)
+                                .show(ui)
+                            }).inner;
                             super::accessibility::selectable(
                                 &row,
                                 egui::accesskit::Role::ListBoxOption,
@@ -331,4 +321,58 @@ fn normalized_number(input: &[u8]) -> &[u8] {
         .position(|digit| *digit != b'0')
         .unwrap_or(input.len());
     &input[first_nonzero..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::shell_tests::find_label_recursive;
+
+    #[test]
+    fn ftb_app_search_clear_and_version_subtitle() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut packs = Vec::new();
+        for name in ["Alpha", "Bravo Audit", "Charlie"] {
+            let path = root.path().join(name);
+            std::fs::create_dir_all(&path)?;
+            std::fs::write(path.join("instance.json"), serde_json::to_vec(&serde_json::json!({
+                "name": name, "uuid": name, "id": 1, "versionId": 2, "version": "1.0",
+                "mcVersion": "1.12.2", "totalPlayTime": 0, "modLoader": "forge-14.23"
+            }))?)?;
+            packs.push(FtbAppPack::fixture(path)?);
+        }
+        let ctx = Context::default();
+        let (tx, _rx) = mpsc::channel();
+        let mut configured = Some(root.path().to_owned());
+        let mut query = "bravo".to_owned();
+        let mut browser = FtbAppBrowser {
+            packs: Request::Ready(FtbAppScan { default_root: configured.clone(), packs, unreadable: 0 }),
+            ..Default::default()
+        };
+        let mut frame = |query: &mut String, events| ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 540.0))),
+            events, ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                browser.show(ui, &tx, query, &mut configured, None, 500.0);
+            });
+        });
+        let _ = frame(&mut query, vec![]);
+        let out = frame(&mut query, vec![]);
+        let name = find_label_recursive(&out, "Bravo Audit")?;
+        assert!(find_label_recursive(&out, "Minecraft 1.12.2")?.y > name.y);
+        assert!(find_label_recursive(&out, "Alpha").is_err());
+        let clear = find_label_recursive(&out, "×")?;
+        let click = |pressed| egui::Event::PointerButton {
+            pos: clear, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame(&mut query, vec![egui::Event::PointerMoved(clear), click(true)]);
+        let _ = frame(&mut query, vec![click(false)]);
+        assert!(query.is_empty());
+        find_label_recursive(&frame(&mut query, vec![]), "Charlie")?;
+        let out = frame(&mut "unmatched".to_string(), vec![]);
+        assert!(find_label_recursive(&out, "No FTB App instances found.").is_err());
+        assert!(find_label_recursive(&out, "Bravo Audit").is_err());
+        Ok(())
+    }
 }

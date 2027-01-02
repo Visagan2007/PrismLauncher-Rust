@@ -130,6 +130,7 @@ impl Launcher {
         self.start_update_check_mode(ctx, manual, false, None);
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn trigger_version_picker(&mut self, ctx: &Context) {
         if self.any_launch_active() {
             self.warn_update_game_running();
@@ -238,12 +239,96 @@ impl Launcher {
         }
     }
 
+    pub(super) fn no_release_selected(&mut self) {
+        self.show_error_box("No version selected.", MessageBoxIcon::Critical, "No version was selected.");
+    }
+
+    fn render_release_picker(
+        &mut self,
+        ui: &mut Ui,
+        update: &mut AvailableUpdate,
+        height: f32,
+    ) -> bool {
+        let mut selected = None;
+        let result = ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
+            ui.set_height(height);
+            let buttons = egui::TopBottomPanel::bottom("release-picker-footer")
+                .show_separator_line(false)
+                .show_inside(ui, |ui| dialog_buttons(ui, |ui| {
+                    (ui.button(tr("OK")).clicked(), ui.button(tr("Cancel")).clicked())
+                })).inner;
+            egui::CentralPanel::default().frame(Frame::NONE).show_inside(ui, |ui| {
+                ui.label(tr_args("Select a version to install.\n\nCurrently installed version: %1", &[APP_VERSION]));
+                let list_h = (ui.available_height() * 0.45).max(50.0);
+                let mut rows: Vec<_> = std::iter::once((None, &*update))
+                    .chain(update.choices.iter().enumerate().map(|(i, release)| (Some(i), release)))
+                    .collect();
+                rows.sort_by(|(_, a), (_, b)| b.version.cmp_precedence(&a.version).then_with(|| a.tag.cmp(&b.tag)));
+                ui.columns(2, |cols| {
+                    cols[0].strong(tr("Version"));
+                    cols[1].strong(tr("Published Date"));
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("release-versions")
+                    .max_height(list_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (index, release) in rows {
+                            ui.push_id(&release.tag, |ui| {
+                                ui.columns(2, |cols| {
+                                    for (col, label) in cols.iter_mut().zip([&release.tag, &release.timestamp]) {
+                                        col.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                        let response = col.add_sized(
+                                            [col.available_width(), 22.0],
+                                            egui::SelectableLabel::new(index.is_none(), label.as_str()),
+                                        );
+                                        if response.clicked() {
+                                            selected = index;
+                                        }
+                                    }
+                                });
+                            });
+                        }
+                    });
+                if let Some(index) = selected {
+                    update.select_choice(index);
+                }
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt(("picker-notes", &update.tag))
+                    .max_height(ui.available_height())
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if update.body.trim().is_empty() {
+                            ui.label(tr("No release notes provided."));
+                        } else {
+                            rich_text::render(ui, &update.body);
+                        }
+                    });
+            });
+            buttons
+        }).inner;
+        if ui.is_sizing_pass() {
+            return true;
+        }
+        match result {
+            (_, true) => self.no_release_selected(),
+            (true, false) => self.start_update_download(ui.ctx(), update),
+            _ => return true,
+        }
+        false
+    }
+
     pub(super) fn render_update_available(
         &mut self,
         ui: &mut Ui,
         update: &mut AvailableUpdate,
         height: f32,
     ) -> bool {
+        if update.selection_mode {
+            return self.render_release_picker(ui, update, height);
+        }
         let (skip, remind, install) = ui
             .allocate_ui(vec2(ui.available_width(), height), |ui| {
                 ui.set_height(height);
@@ -573,6 +658,43 @@ mod tests {
             vec![egui::Event::PointerMoved(pos), event(true)],
         );
         let _ = frame(ctx, launcher, vec![event(false)]);
+    }
+
+    #[test]
+    fn picker_changes_release_notes_keeps_order_and_cancels_without_skipping() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, Store::new(root.path().into())?);
+        launcher.preferences.detach_dialogs = false;
+        let mut update = updater::test_update();
+        update.selection_mode = true;
+        update.timestamp = "2026-10-02".into();
+        update.body = "Latest notes".into();
+        let mut old = update.clone();
+        old.tag = "v99.1.0".into();
+        old.version = semver::Version::parse("99.1.0")?;
+        old.timestamp = "2026-09-01".into();
+        old.body = "Earlier notes".into();
+        update.choices.push(old);
+        launcher.dialog = Some(Dialog::UpdateAvailable(Box::new(update)));
+        frame(&ctx,&mut launcher, vec![]);
+        let output = frame(&ctx,&mut launcher, vec![]);
+        for label in ["Version", "Published Date", "2026-09-01", "Latest notes", "OK", "Cancel"] {
+            text_position(&output,label)?;
+        }
+        let pos = text_position(&output,"v99.1.0")?;
+        click(&ctx,&mut launcher,pos);
+        let output = frame(&ctx,&mut launcher, vec![]);
+        assert!(text_position(&output,"v99.2.0")?.y < text_position(&output,"v99.1.0")?.y);
+        assert!(text_position(&output,"Latest notes").is_err());
+        text_position(&output,"Earlier notes")?;
+        let Some(Dialog::UpdateAvailable(update)) = &launcher.dialog else {unreachable!()};
+        assert_eq!(update.tag, "v99.1.0");
+        click(&ctx,&mut launcher,text_position(&output,"Cancel")?);
+        assert!(launcher.dialog.is_none() && launcher.updater.download.is_none());
+        assert_eq!(launcher.error.as_deref(),Some("No version was selected."));
+        assert!(launcher.updater.state.skipped_tags.is_empty());
+        Ok(())
     }
 
     #[test]

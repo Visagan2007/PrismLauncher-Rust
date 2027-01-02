@@ -65,7 +65,24 @@ pub(crate) struct RuntimeRelease {
     pub(crate) major: u32,
     pub(crate) version: String,
     pub(crate) recommended: bool,
+    pub(crate) release_date: String,
+    pub(crate) package_type: String,
     pub(super) download: RuntimeDownload,
+}
+
+#[cfg(test)]
+impl RuntimeRelease {
+    pub(crate) fn fixture(major: u32, version: &str) -> Self {
+        let sha1 = "0".repeat(40);
+        let record = serde_json::from_value(serde_json::json!({
+            "name": format!("java-runtime-{major}"), "vendor": "mojang",
+            "runtimeOS": "windows-x64", "downloadType": "manifest", "packageType": "jre",
+            "releaseTime": "2025-01-21T00:00:00Z", "version": { "major": major, "name": version },
+            "url": format!("https://piston-meta.mojang.com/v1/packages/{sha1}/manifest.json"),
+            "checksum": { "type": "sha1", "hash": sha1 }
+        })).unwrap();
+        build_release(major, &record, major != 23).unwrap()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -99,6 +116,8 @@ struct RuntimeRecord {
     runtime_os: String,
     download_type: String,
     package_type: String,
+    #[serde(default)]
+    release_time: Option<String>,
     url: String,
     checksum: Option<Checksum>,
     version: Option<RuntimeVersion>,
@@ -418,6 +437,9 @@ fn build_release(major: u32, record: &RuntimeRecord, recommended: bool) -> Resul
         major,
         version,
         recommended,
+        release_date: record.release_time.as_deref().unwrap_or_default()
+            .split('T').next().unwrap_or_default().to_owned(),
+        package_type: record.package_type.to_uppercase(),
         download,
     })
 }

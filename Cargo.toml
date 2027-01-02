@@ -47,6 +47,7 @@ jni = { version = "0.21.1", features = ["invocation"] }
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 tar = { version = "0.4.46", default-features = false }
 sys-locale = "0.3"
+webbrowser = "1"
 icu_locale = "2.1"
 icu_decimal = "2.1"
 icu_datetime = "2.1"
@@ -109,6 +110,8 @@ opt-level = "z"
 [patch.crates-io]
 # eframe 0.31.1 initializes AccessKit only for the root Glow viewport.
 eframe = { path = "vendor/eframe" }
+# Keep one Wayland clipboard queue alive across native dialog lifetimes.
+smithay-clipboard = { path = "vendor/smithay-clipboard" }
 # AccessKit 0.26 can remove live controls when an accessibility node changes parents.
 accesskit_consumer = { path = "vendor/accesskit_consumer" }
 # The Linux AT-SPI dependencies require zbus_xml 4.x; use the same crate with

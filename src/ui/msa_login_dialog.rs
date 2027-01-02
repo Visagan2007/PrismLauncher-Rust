@@ -69,6 +69,7 @@ struct DeviceBranch {
 pub(super) struct MsaLoginDialog {
     pub(super) origin: MsaLoginContext,
     browser: BrowserBranch,
+    open_sign_in: fn(&str) -> bool,
     device: DeviceBranch,
     user_cancelled: bool,
     resolved: Option<MsaLoginResult>,
@@ -130,6 +131,7 @@ impl MsaLoginDialog {
     ) -> Self {
         Self {
             origin,
+            open_sign_in: |url| webbrowser::open(url).is_ok(),
             browser: BrowserBranch {
                 id: browser_id,
                 active: true,
@@ -324,20 +326,16 @@ impl MsaLoginDialog {
                             .fill(accent)
                             .min_size(vec2(250.0, 40.0));
                             if ui.add(btn).clicked() {
-                                ui.ctx().open_url(egui::OpenUrl::new_tab(url.clone()));
+                                *copied_backup = !(self.open_sign_in)(url);
+                                if *copied_backup {
+                                    ui.ctx().copy_text(url.clone());
+                                }
                             }
                             ui.add_space(4.0);
                             if *copied_backup {
                                 ui.label(
                                     RichText::new(tr("Copied")).small().weak(),
                                 );
-                            } else if ui
-                                .small_button(tr("Copy sign-in link"))
-                                .on_hover_text(url.as_str())
-                                .clicked()
-                            {
-                                ui.ctx().copy_text(url.clone());
-                                *copied_backup = true;
                             }
                         });
                     }
@@ -473,7 +471,7 @@ fn render_centered_code_row(ui: &mut Ui, user_code: &str, copied: &mut bool) {
         .painter()
         .layout_no_wrap(user_code.to_owned(), code_font.clone(), code_color);
     let copy_galley = ui.painter().layout_no_wrap(
-        "Copy".to_owned(),
+        tr("Copy code to clipboard").to_string(),
         FontId::proportional(12.5),
         ui.visuals().text_color(),
     );
@@ -500,7 +498,7 @@ fn render_centered_code_row(ui: &mut Ui, user_code: &str, copied: &mut bool) {
                 .strong(),
         );
         ui.add_space(4.0);
-        if ui.button(tr("Copy")).on_hover_text(tr("Copy code to clipboard")).clicked() {
+        if ui.button(tr("Copy code to clipboard")).clicked() {
             ui.ctx().copy_text(user_code.to_owned());
             *copied = true;
         }
@@ -786,7 +784,7 @@ mod tests {
             "Or",
             "ABCD-EFGH",
             "https://www.microsoft.com/link",
-            "Copy",
+            "Copy code to clipboard",
             "Open https://www.microsoft.com/link or scan the QR and enter the above code if needed.",
             "Cancel",
         ] {
@@ -804,7 +802,7 @@ mod tests {
         // Verify horizontal centering of "Or", code + Copy, and QR above code.
         let or_rect = texts.iter().find(|(t, _)| t == "Or").unwrap().1;
         let code_rect = texts.iter().find(|(t, _)| t == "ABCD-EFGH").unwrap().1;
-        let copy_rect = texts.iter().find(|(t, _)| t == "Copy").unwrap().1;
+        let copy_rect = texts.iter().find(|(t, _)| t == "Copy code to clipboard").unwrap().1;
         assert!(
             (or_rect.center().x - 230.0).abs() < 4.0,
             "Expected Or divider centered around 230px, got {:?}",
@@ -835,9 +833,16 @@ mod tests {
             code_rect
         );
 
+        dialog.open_sign_in = |url| {
+            assert!(url.starts_with("https://login.microsoftonline.com/"));
+            true
+        };
         let (_, browser) = click_button(&ctx, &mut dialog, "Sign in with Microsoft");
-        assert!(browser.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::OpenUrl(_))));
         assert!(!browser.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))));
+        dialog.open_sign_in = |_| false;
+        let (_, fallback) = click_button(&ctx, &mut dialog, "Sign in with Microsoft");
+        assert!(fallback.platform_output.commands.iter().any(|c| matches!(c,
+            egui::OutputCommand::CopyText(link) if link.starts_with("https://login.microsoftonline.com/"))));
         for code in ["ABCD-EFGH", "JKLM-NPQR"] {
             dialog.on_progress(
                 &ctx,
@@ -848,7 +853,7 @@ mod tests {
                     expires_in: 900,
                 },
             );
-            let (result, output) = click_button(&ctx, &mut dialog, "Copy");
+            let (result, output) = click_button(&ctx, &mut dialog, "Copy code to clipboard");
             assert_eq!(result, MsaLoginResult::Active);
             assert!(output.platform_output.commands.iter().any(|command| {
                 matches!(command, egui::OutputCommand::CopyText(value) if value == code)

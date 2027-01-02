@@ -95,6 +95,9 @@ pub(super) struct NewForm {
 
     pub(super) mod_loader: ModLoaderChoice,
     pub(super) loader_version: String,
+    // Browsing another loader catalogue does not replace a build the user
+    // explicitly chose for this Minecraft version.
+    pub(super) chosen_build: Option<(String, ModLoaderChoice, String)>,
     // Refresh resets the list selection, but the draft keeps the user's choice.
     pub(super) version_highlight_cleared: bool,
     pub(super) loader_highlight_cleared: bool,
@@ -149,6 +152,7 @@ impl Default for NewForm {
             filter_experiments: false,
             mod_loader: ModLoaderChoice::None,
             loader_version: String::new(),
+            chosen_build: None,
             version_highlight_cleared: false,
             loader_highlight_cleared: false,
             available_loaders: Vec::new(),
@@ -259,16 +263,26 @@ impl NewForm {
         output.response
     }
 
+    pub(super) fn selected_build(&self) -> Option<(ModLoaderChoice, &str)> {
+        if self.mod_loader == ModLoaderChoice::None || self.version.trim().is_empty() {
+            return None;
+        }
+        if let Some((game, loader, build)) = &self.chosen_build
+            && game == &self.version && *loader != self.mod_loader
+        {
+            return Some((*loader, build.as_str()));
+        }
+        let version = self.loader_version.trim();
+        (!version.is_empty()).then_some((self.mod_loader, version))
+    }
+
     pub(super) fn update_custom_name(&mut self) -> bool {
         if self.name_customized {
             return false;
         }
         let version = self.version.trim();
-        let suggested = if !version.is_empty()
-            && self.mod_loader.uid().is_some()
-            && !self.loader_version.is_empty()
-        {
-            format!("{version} {}", self.mod_loader.name())
+        let suggested = if let Some((loader, _)) = self.selected_build() {
+            format!("{version} {}", loader.name())
         } else {
             version.to_owned()
         };
@@ -285,7 +299,8 @@ impl NewForm {
             && (self.mod_loader == ModLoaderChoice::None
                 || (!self.loaders_loading
                     && self.loader_error.is_none()
-                    && (!self.loader_version.trim().is_empty() || self.available_loaders.is_empty())))
+                    && (self.selected_build().is_some()
+                        || filter_loader_versions(&self.available_loaders, &self.loader_search).is_empty())))
     }
 
     pub(super) fn set_archive_input(&mut self, input: ArchiveInput) {
@@ -402,17 +417,6 @@ impl Launcher {
     pub(super) fn new_instance(&mut self, ui: &mut Ui, form: &mut NewForm, body_height: f32) -> bool {
         let mut enter = false;
         let mut configure_curseforge = false;
-        if let Some(draft) = &mut form.icon_picker {
-            if let Some(accepted) = self.show_icon_picker(ui, draft, body_height) {
-                if accepted {
-                    form.icon = draft.picker.selected().to_owned();
-                    form.icon_customized = true;
-                }
-                form.icon_picker = None;
-            }
-            return true;
-        }
-
         let theme = &self.active_theme;
         let (highlight_bg, highlight_fg) = theme.highlight_colors();
         let (base_bg, _) = theme.base_colors();
@@ -747,7 +751,7 @@ impl Launcher {
                                     form.ftb.show(ui, &self.tx, &mut form.platform_search, body_height);
                                     if !form.name_customized {
                                         form.name = form.ftb.selection()
-                                            .map(|(pack, _)| pack.name.clone()).unwrap_or_default();
+                                            .map(|(pack, _)| pack.display_name()).unwrap_or_default();
                                     }
                                 }
                                 NewInstanceTab::FtbLegacy => {
@@ -1055,19 +1059,17 @@ impl Launcher {
                     return false;
                 }
 
-                let loader = form
-                    .mod_loader
-                    .uid()
-                    .filter(|_| !form.loader_version.trim().is_empty())
-                    .map(|uid| (uid, form.loader_version.trim()));
+                let loader = form.selected_build()
+                    .and_then(|(loader, build)| loader.uid().map(|uid| (uid, build)));
                 let result = target_store.with_instance_template(template.clone()).create_with_loader(
                         form.name.trim(), &form.group, form.version.trim(), &form.icon, loader, None,
                     );
                 match result {
                     Ok(instance) => {
                         self.reload();
-                        self.select(instance.id);
+                        self.select(instance.id.clone());
                         self.flash = format!("Added {}.", instance.name);
+                        self.download_created_instance(ui.ctx(), &instance);
                         self.show_instance_template_warning(template.as_ref());
                         keep_open = false;
                     }
@@ -1220,10 +1222,19 @@ impl Launcher {
                 let visible = if filters_changed || outcome.search_changed { self.filter_versions(form) } else { visible };
                 let selected_is_visible = visible.iter().any(|&idx| self.versions[idx].id == form.version);
                 if !selected_is_visible || outcome.search_changed && !form.search.is_empty() {
-                    form.version = visible.first().map(|&idx| self.versions[idx].id.clone()).unwrap_or_default();
+                    // Removing the selected type in a Qt list moves the cursor to the
+                    // next surviving row, or to the last one if the tail disappeared.
+                    let previous = self.versions.iter().position(|v| v.id == form.version);
+                    let next = if filters_changed && !outcome.search_changed && let Some(index) = previous {
+                        visible.iter().find(|&&i| i > index).or_else(|| visible.last())
+                    } else {
+                        visible.first()
+                    };
+                    form.version = next.map(|&idx| self.versions[idx].id.clone()).unwrap_or_default();
                 }
             }
             if form.version != prev_version {
+                form.chosen_build = None;
                 form.version_highlight_cleared = false;
                 ui.ctx().request_repaint();
                 if form.mod_loader.uid().is_some() {
@@ -1291,7 +1302,11 @@ impl Launcher {
                 form.loader_version = new_selection;
                 form.loader_highlight_cleared = false;
             }
+            if loader_outcome.row_chosen && !form.loader_version.is_empty() {
+                form.chosen_build = Some((form.version.clone(), form.mod_loader, form.loader_version.clone()));
+            }
             if loader_outcome.search_changed {
+                form.chosen_build = None;
                 form.loader_highlight_cleared = false;
                 let updated = filter_loader_versions(&form.available_loaders, &form.loader_search);
                 form.loader_version = updated
@@ -1395,6 +1410,7 @@ impl Launcher {
                     None => 0,
                 };
                 let next_ver = row_at(next_idx).version.to_owned();
+                outcome.row_chosen = true;
                 if *selected_version != next_ver {
                     *selected_version = next_ver.clone();
                     key_selected = Some(next_ver);
@@ -1648,6 +1664,7 @@ impl Launcher {
                     }
 
                     if let Some(new_ver) = clicked {
+                        outcome.row_chosen = true;
                         *selected_version = new_ver;
                     }
                 });
@@ -1751,7 +1768,10 @@ impl Launcher {
             enter = pressed_enter(ui, &location);
             if ui.button(tr("Browse...")).clicked()
                 && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Instance archives", &["zip", "mrpack"])
+                    .set_title(tr("Choose modpack").as_ref())
+                    .add_filter("Supported files", &["zip", "zipx", "mrpack"])
+                    .add_filter("ZIP archive", &["zip", "zipx"])
+                    .add_filter("Modrinth pack", &["mrpack"])
                     .pick_file()
             {
                 form.import_location = path.to_string_lossy().into_owned();

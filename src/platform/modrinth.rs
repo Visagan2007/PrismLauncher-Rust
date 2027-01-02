@@ -443,6 +443,21 @@ pub(crate) fn find_downloads_by_hash(
     hashes: &[String],
     cancelled: Option<&AtomicBool>,
 ) -> Result<HashMap<String, Vec<String>>> {
+    matching_downloads(hashes, "sha512", cancelled)
+}
+
+pub(crate) fn find_curseforge_alternatives(
+    hashes: &[String],
+    cancelled: &AtomicBool,
+) -> Result<HashMap<String, Vec<String>>> {
+    matching_downloads(hashes, "sha1", Some(cancelled))
+}
+
+fn matching_downloads(
+    hashes: &[String],
+    algorithm: &str,
+    cancelled: Option<&AtomicBool>,
+) -> Result<HashMap<String, Vec<String>>> {
     #[derive(Deserialize)]
     struct VersionFiles {
         #[serde(default)]
@@ -455,11 +470,12 @@ pub(crate) fn find_downloads_by_hash(
     }
 
     let versions: HashMap<String, VersionFiles> =
-        query_versions_by_hash(hashes, cancelled)?;
+        query_versions_by_hash(hashes, algorithm, cancelled)?;
     Ok(hashes.iter().filter_map(|hash| {
         let version = versions.get(hash)?;
         let matching = version.files.iter().filter_map(|file| {
-            file.hashes.sha512.as_deref().is_some_and(|value| value.eq_ignore_ascii_case(hash))
+            let digest = if algorithm == "sha1" { &file.hashes.sha1 } else { &file.hashes.sha512 };
+            digest.as_deref().is_some_and(|value| value.eq_ignore_ascii_case(hash))
                 .then(|| file.url.clone())
         }).collect();
         Some((hash.clone(), matching))
@@ -468,6 +484,7 @@ pub(crate) fn find_downloads_by_hash(
 
 fn query_versions_by_hash<T: DeserializeOwned>(
     hashes: &[String],
+    algorithm: &str,
     cancelled: Option<&AtomicBool>,
 ) -> Result<HashMap<String, T>> {
     ensure!(
@@ -476,7 +493,7 @@ fn query_versions_by_hash<T: DeserializeOwned>(
     );
     let response = client()?
         .post(format!("{}/version_files", api_base()))
-        .json(&json!({ "hashes": hashes, "algorithm": "sha512" }))
+        .json(&json!({ "hashes": hashes, "algorithm": algorithm }))
         .send()
         .map_err(reqwest::Error::without_url)
         .context("Find Modrinth files by hash")?;
@@ -487,7 +504,7 @@ pub(crate) fn find_installed_versions_by_hash(
     hashes: &[String],
     cancelled: &AtomicBool,
 ) -> Result<HashMap<String, PackVersion>> {
-    let mut response: HashMap<String, serde_json::Value> = query_versions_by_hash(hashes, Some(cancelled))?;
+    let mut response: HashMap<String, serde_json::Value> = query_versions_by_hash(hashes, "sha512", Some(cancelled))?;
     Ok(hashes.iter().filter_map(|hash| {
         let mut record = response.remove(hash)?;
         let files = record.get_mut("files")?.as_array_mut()?;
@@ -593,10 +610,14 @@ pub(crate) fn pack_version_cancellable(version_id: &str, cancelled: &AtomicBool)
     Ok(version)
 }
 
-pub fn managed_pack_versions(project_id: &str) -> Result<Vec<PackVersion>> {
+pub(crate) fn managed_pack_versions_url(project_id: &str) -> Result<String> {
     validate_identifier(project_id)?;
+    Ok(format!("{}/project/{project_id}/version", api_base()))
+}
+
+pub fn managed_pack_versions(project_id: &str) -> Result<Vec<PackVersion>> {
     let results = get_json(
-        client()?.get(format!("{}/project/{project_id}/version", api_base())),
+        client()?.get(managed_pack_versions_url(project_id)?),
         "Modrinth managed pack versions",
     )?;
     Ok(parse_pack_versions(results, project_id, &PackFilters::default()))
@@ -999,7 +1020,7 @@ fn is_test_loopback(url: &Url) -> bool {
         && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
 }
 
-fn is_pack_cdn(url: &Url) -> bool {
+pub(crate) fn is_pack_cdn(url: &Url) -> bool {
     #[cfg(test)]
     if is_test_loopback(url) {
         return true;
@@ -1036,7 +1057,7 @@ fn pack_cdn_client() -> Result<Client> {
     Ok((*client).clone())
 }
 
-fn pack_cdn_client_for_url(_url: &Url) -> Result<Client> {
+pub(crate) fn pack_cdn_client_for_url(_url: &Url) -> Result<Client> {
     #[cfg(test)]
     if is_test_loopback(_url) {
         return http::direct_test_client_builder(http::configured_timeout())

@@ -533,12 +533,14 @@ impl InstanceAllSettings {
             let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
             ini.set("MinMemAlloc", &lo.to_string());
             ini.set("MaxMemAlloc", &hi.to_string());
+            ini.set("PermGen", &self.java.permgen_mb.unwrap_or(128).clamp(4, 1_048_576).to_string());
             ini.set("LowMemWarning", bool_str(self.low_mem_warning));
         } else {
             ini.remove("MinMemAlloc");
             ini.remove("MinMemoryAlloc");
             ini.remove("MaxMemAlloc");
             ini.remove("MaxMemoryAlloc");
+            ini.remove("PermGen");
             ini.remove("LowMemWarning");
         }
 
@@ -717,6 +719,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_fabric_is_an_instance_loader_choice_and_persists() -> Result<()> {
+        assert_eq!(MOD_LOADER_OPTIONS.len(), 10);
+        assert_eq!(MOD_LOADER_OPTIONS[7], ("legacy-fabric", "Legacy Fabric"));
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().to_path_buf())?;
+        let instance = store.create("Loaders", "", "1.8.9", "grass")?;
+        let mut draft = InstanceAllSettings::read_from_instance(&instance)?;
+        draft.override_mod_loaders = true;
+        draft.mod_download_loaders = vec!["forge".into(), "legacy-fabric".into()];
+        draft.write_to_instance(&store, &instance)?;
+        let saved = InstanceAllSettings::read_from_instance(&instance)?;
+        assert!(saved.override_mod_loaders);
+        assert_eq!(saved.mod_download_loaders, draft.mod_download_loaders);
+        Ok(())
+    }
+
+    #[test]
+    fn instance_permgen_round_trip_and_memory_reset() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().to_path_buf())?;
+        let instance = store.create("Memory", "", "1.8.9", "grass")?;
+        let initial = InstanceAllSettings::read_from_instance(&instance)?;
+        let mut changed = InstanceAllSettings::read_from_instance(&instance)?;
+        changed.java.override_memory = true;
+        changed.java.min_mb = Some(640);
+        changed.java.max_mb = Some(4096);
+        changed.write_changes_to_instance(&initial, &store, &instance)?;
+        let saved = InstanceAllSettings::read_from_instance(&instance)?;
+        assert_eq!((saved.java.min_mb, saved.java.max_mb, saved.java.permgen_mb), (Some(640), Some(4096), Some(128)));
+        changed.java.permgen_mb = Some(136);
+        changed.write_changes_to_instance(&saved, &store, &instance)?;
+        let saved = InstanceAllSettings::read_from_instance(&instance)?;
+        assert_eq!(saved.java.permgen_mb, Some(136));
+        initial.write_changes_to_instance(&saved, &store, &instance)?;
+        assert_eq!(InstanceAllSettings::read_from_instance(&instance)?.java.permgen_mb, None);
+        Ok(())
+    }
+
+    #[test]
     fn preserves_unrelated_keys_and_resets_disabled_override_children() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Store::new(dir.path().to_path_buf())?;
@@ -765,8 +806,8 @@ mod tests {
     }
 
     #[test]
-    fn defaults_and_unset_ini_use_calculated_default_window_size() {
-        let expected = crate::system::display::default_window_size();
+    fn defaults_and_unset_ini_use_prism_default_window_size() {
+        let expected = (854, 480);
         let defaults = InstanceAllSettings::default();
         assert_eq!((defaults.win_width, defaults.win_height), expected);
 

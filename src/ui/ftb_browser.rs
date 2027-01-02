@@ -151,8 +151,9 @@ impl FtbBrowser {
                                 .and_then(Request::ready)
                                 .map(|cached| &cached.texture);
                             let is_selected = selected.is_some_and(|(id, _)| id == pack.id);
+                            let title = pack.display_name();
                             let item = super::ProjectItem::new(
-                                &pack.name,
+                                &title,
                                 &pack.synopsis,
                                 icon,
                                 egui::vec2(48.0, 48.0),
@@ -185,9 +186,7 @@ impl FtbBrowser {
                     if let Some((id, _)) = selected
                         && let Some(pack) = self.packs.iter().find(|pack| pack.id == id)
                     {
-                        ui.strong(&pack.name);
-                        ui.separator();
-                        super::rich_text::render_project_description(ui, &pack.description);
+                        super::rich_text::render_pack_description(ui, &pack.description);
                     }
                 },
             );

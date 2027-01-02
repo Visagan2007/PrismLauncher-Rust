@@ -16,6 +16,16 @@ use super::style::Alignment;
     }
 
     #[test]
+    fn ftb_multiline_image_alt_text_preserves_adjacent_blocks() {
+        let blocks = parse("![Logo](https://example.org/logo.png)\n![Description -\nLine one.\nLine two.](https://example.org/about.png)\nAfter");
+        assert_eq!(blocks.len(), 3);
+        assert!(matches!(&blocks[1], Block::Image { url, alt, .. }
+            if url == "https://example.org/about.png" && alt == "Description - Line one. Line two."));
+        let broken = parse("![unfinished\n![Valid](https://example.org/valid.png)");
+        assert!(matches!(&broken[1], Block::Image { alt, .. } if alt == "Valid"));
+    }
+
+    #[test]
     fn parses_linked_image_with_spaces() {
         let snippet = "[ ![COBBLEVERSE SERVER Apex Hosting Minecraft]( https://cdn.modrinth.com/image.webp ) ] ( https://apexhost.gg/LUMYVERSE )";
         let blocks = parse(snippet);

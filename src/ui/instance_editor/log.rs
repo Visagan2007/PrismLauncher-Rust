@@ -554,7 +554,7 @@ pub(super) fn join_log_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> St
 
 impl Launcher {
     pub(in crate::ui) fn append_editor_log_line(&mut self, line: String) {
-        self.log_sink.push_launcher_line(line);
+        self.log_sink.push(line);
         self.drain_log();
     }
 
@@ -562,7 +562,7 @@ impl Launcher {
         if self.log_instance.as_deref() == Some(instance_id) {
             self.append_editor_log_line(line);
         } else if let Some(console) = self.instance_consoles.get(instance_id) {
-            console.sink.push_launcher_line(line);
+            console.sink.push(line);
             self.drain_log();
         }
     }
@@ -608,7 +608,7 @@ impl Launcher {
     fn render_current_console(&mut self, ui: &mut Ui, instance: &Instance, width: f32, height: f32) {
         let page_top = ui.cursor().top();
         let owns_log = self.log_instance.as_ref() == Some(&instance.id);
-        let has_log_lines = owns_log && !self.log.is_empty();
+        let console_active = owns_log || self.log_instance.is_none();
         let (base_bg, _) = Self::prism_base_colors(ui.visuals());
         let border = ui.visuals().widgets.noninteractive.bg_stroke;
 
@@ -643,7 +643,7 @@ impl Launcher {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if ui
-                    .add_enabled(has_log_lines, egui::Button::new(tr("Clear")).min_size(vec2(70.0, 24.0)))
+                    .add_enabled(console_active, egui::Button::new(tr("Clear")).min_size(vec2(70.0, 24.0)))
                     .on_hover_text(tr("Clear the log"))
                     .clicked()
                 {
@@ -655,12 +655,13 @@ impl Launcher {
                 }
                 if ui
                     .add_enabled(
-                        has_log_lines && !self.log_upload_in_flight,
+                        console_active && !self.log_upload_in_flight,
                         egui::Button::new(tr("Upload")).min_size(vec2(70.0, 24.0)),
                     )
                     .on_hover_text(tr("Upload the log to the paste service configured in preferences"))
                     .clicked()
                 {
+                    self.log_instance.get_or_insert_with(|| instance.id.clone());
                     self.append_editor_log_line(format!("Log upload triggered at: {}", jiff::ZonedDateTime::now().strftime("%a, %d %b %Y %H:%M:%S %z")));
                     let text = join_log_lines(self.log.iter().map(String::as_str));
                     self.editor_page_state.confirm_log_upload = Some(PendingLogUpload {
@@ -673,10 +674,11 @@ impl Launcher {
                     });
                 }
                 if ui
-                    .add_enabled(has_log_lines, egui::Button::new(tr("Copy")).min_size(vec2(70.0, 24.0)))
+                    .add_enabled(console_active, egui::Button::new(tr("Copy")).min_size(vec2(70.0, 24.0)))
                     .on_hover_text(tr("Copy the whole log into the clipboard"))
                     .clicked()
                 {
+                    self.log_instance.get_or_insert_with(|| instance.id.clone());
                     self.append_editor_log_line(format!("Clipboard copy at: {}", jiff::ZonedDateTime::now().strftime("%a, %d %b %Y %H:%M:%S %z")));
                     let text = join_log_lines(self.log.iter().map(String::as_str));
                     ui.ctx().copy_text(crate::services::mclogs::anonymize_log(&text));
@@ -687,6 +689,7 @@ impl Launcher {
 
         let log_h = compute_log_frame_height(ui, page_top, height);
 
+        let has_log_lines = self.log_instance.as_ref() == Some(&instance.id) && !self.log.is_empty();
         let (first, second) = self.log.as_slices();
         let lines = LogLines {
             first: if has_log_lines { first } else { &[] },
@@ -724,7 +727,7 @@ impl Launcher {
             "editor_log",
             &mut self.editor_log_search,
             &mut self.editor_log_focus_search,
-            has_log_lines,
+            console_active,
             match_count,
         );
         if find_fwd || find_back {
@@ -735,7 +738,7 @@ impl Launcher {
             }
         }
         if scroll_bottom {
-            log_view.search.reset_cursor();
+            self.editor_log_scroll_to_match = false;
             self.editor_log_scroll_to_bottom = true;
             ui.ctx().request_repaint();
         }
@@ -745,6 +748,58 @@ impl Launcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn console_pause_bottom_and_empty_actions_preserve_log_state() -> anyhow::Result<()> {
+        use crate::ui::{Store, shell_tests::find_label_recursive};
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().into())?;
+        let inst = store.create("Console", "", "1.8.9", "default")?;
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        launcher.begin_instance_console(&inst.id);
+        launcher.append_editor_log_line(r"Launch failed: C:\Users\TestUser\javaw.exe".into());
+        launcher.editor_log_search = "javaw.exe".into();
+        let frame = |launcher: &mut Launcher, events| ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(850.0, 560.0))),
+            events, ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| launcher.editor_log_tab(ui, &inst, 805.0, 510.0));
+        });
+        let click = |launcher: &mut Launcher, label| -> anyhow::Result<egui::FullOutput> {
+            let out = frame(launcher, vec![]);
+            let pos = find_label_recursive(&out, label)?;
+            let button = |pressed| egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            };
+            let _ = frame(launcher, vec![egui::Event::PointerMoved(pos), button(true)]);
+            Ok(frame(launcher, vec![button(false)]))
+        };
+        let _ = frame(&mut launcher, vec![]);
+        click(&mut launcher, "Find")?;
+        assert!(launcher.editor_page_state.live_log_layout.search.active().is_some());
+        click(&mut launcher, "Bottom")?;
+        assert!(launcher.editor_page_state.live_log_layout.search.active().is_some());
+        let out = click(&mut launcher, "Copy")?;
+        assert!(out.platform_output.commands.iter().any(|command| matches!(command,
+            egui::OutputCommand::CopyText(text) if text.contains("********") && !text.contains("TestUser"))));
+        assert_eq!(launcher.log.len(), 2);
+        click(&mut launcher, "Keep updating")?;
+        click(&mut launcher, "Copy")?;
+        assert_eq!(launcher.log.len(), 2);
+        click(&mut launcher, "Keep updating")?;
+        click(&mut launcher, "Clear")?;
+        assert!(launcher.log.is_empty());
+        click(&mut launcher, "Bottom")?;
+        assert!(launcher.editor_log_scroll_to_bottom);
+        click(&mut launcher, "Copy")?;
+        assert_eq!(launcher.log.len(), 1);
+        click(&mut launcher, "Clear")?;
+        click(&mut launcher, "Upload")?;
+        assert!(launcher.editor_page_state.confirm_log_upload.is_some());
+        Ok(())
+    }
 
     #[test]
     fn search_counts_ascii_and_unicode_and_keeps_only_one_index_entry_per_line() {

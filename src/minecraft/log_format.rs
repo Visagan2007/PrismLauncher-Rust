@@ -45,7 +45,19 @@ impl LogLevel {
     }
 
     pub(crate) fn guess(line: &str, previous: Self) -> Self {
-        if line.starts_with("Clipboard copy at: ")
+        if line.starts_with("Warning: ") || line.starts_with("The pinned Java ")
+            || (line.starts_with("Launch failed: ") && line.to_ascii_lowercase().contains("java"))
+        {
+            return Self::Warning;
+        }
+        if line.starts_with(crate::build_config::APP_DISPLAY_NAME) && line.contains(" version: ")
+            || line.starts_with("Launched instance in ")
+            || line.starts_with("Launch failed: ")
+            || line.starts_with("Launching Minecraft ")
+            || line.starts_with("Reading Minecraft ")
+            || line.starts_with("Java is version ")
+            || matches!(line, "Minecraft folder is:" | "Java path is:" | "Java Arguments:" | "Minecraft arguments:")
+            || line.starts_with("Clipboard copy at: ")
             || line.starts_with("Log upload triggered at: ")
             || line.starts_with("Log uploaded to: ")
         {
@@ -519,6 +531,16 @@ mod tests {
             LogLevel::guess("message", LogLevel::Error),
             LogLevel::Unknown
         );
+    }
+
+    #[test]
+    fn launcher_banner_and_java_diagnostics_use_console_theme_levels() {
+        let banner = format!("{} version: 0.9.0", crate::build_config::APP_DISPLAY_NAME);
+        for line in [banner.as_str(), "Launched instance in offline mode", "Minecraft folder is:", "Clipboard copy at: 10:00"] {
+            assert_eq!(LogLevel::guess(line, LogLevel::Unknown), LogLevel::Launcher);
+        }
+        assert_eq!(LogLevel::guess("Launch failed: Open Java executable javaw.exe", LogLevel::Unknown), LogLevel::Warning);
+        assert_eq!(LogLevel::guess("Warning: Configured system path does not exist", LogLevel::Unknown), LogLevel::Warning);
     }
 
     #[test]

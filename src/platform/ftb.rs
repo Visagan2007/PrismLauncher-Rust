@@ -31,14 +31,15 @@ pub(crate) struct FtbPack {
 }
 
 impl FtbPack {
+    // FTBPackManifest.cpp removes punctuation and spaces in place when generating safeName.
+    pub(crate) fn display_name(&self) -> String {
+        let compact: String = self.name.chars().filter(char::is_ascii_alphanumeric).collect();
+        if compact.is_empty() { self.name.clone() } else { compact }
+    }
+
     #[cfg(test)]
     pub(crate) fn icon_key(&self) -> String {
-        let name: String = self
-            .name
-            .chars()
-            .filter(char::is_ascii_alphanumeric)
-            .collect();
-        format!("ftb_{}", name.to_ascii_lowercase())
+        format!("ftb_{}", self.display_name().to_ascii_lowercase())
     }
 }
 
@@ -141,12 +142,13 @@ pub(crate) fn catalog_view<'a>(
     let query = query.trim().to_lowercase();
     let mut visible: Vec<_> = packs
         .iter()
-        .filter(|pack| !pack.versions.is_empty() && pack.name.to_lowercase().contains(&query))
+        .filter(|pack| !pack.versions.is_empty() && (pack.name.to_lowercase().contains(&query)
+            || pack.display_name().to_ascii_lowercase().contains(&query)))
         .collect();
     visible.sort_by(|left, right| match sort {
         FtbSort::Plays => right.plays.cmp(&left.plays),
         FtbSort::Installs => right.installs.cmp(&left.installs),
-        FtbSort::Name => super::natural_compare(&left.name, &right.name),
+        FtbSort::Name => super::natural_compare(&left.display_name(), &right.display_name()),
     });
     visible
 }
@@ -457,6 +459,10 @@ mod tests {
         assert_eq!(ids("pack", FtbSort::Installs), [1, 3]);
         assert_eq!(ids("", FtbSort::Name), [1, 3]);
         assert_eq!(ids("ack 10", FtbSort::Name), [3]);
+        assert_eq!(ids("Pack10", FtbSort::Name), [3]);
+        let stone: FtbPack = serde_json::from_value(pack(100, "FTB StoneBlock 3", 1, 1))?;
+        assert_eq!(stone.display_name(), "FTBStoneBlock3");
+        assert_eq!(stone.name, "FTB StoneBlock 3");
         assert_eq!(packs[0].versions[0].id, 10);
         assert_eq!(packs[0].icon_key(), "ftb_pack10");
         assert_eq!(

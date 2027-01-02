@@ -2317,6 +2317,8 @@ mod tests {
             loop {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // Windows may inherit the listener's nonblocking mode on accept.
+                        stream.set_nonblocking(false)?;
                         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
                         let mut request = String::new();
                         BufReader::new(&mut stream).read_line(&mut request)?;

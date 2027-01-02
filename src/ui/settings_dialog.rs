@@ -36,6 +36,10 @@ fn settings_folder_path(root: &Path, selected: &Path) -> String {
 }
 
 pub(in crate::ui) enum SettingsMessageModal {
+    SelectJava {
+        major: Option<u32>,
+        list: java_discovery::JavaList,
+    },
     ConfirmInstanceFolder {
         choice: FolderChoice,
         warning: &'static str,
@@ -292,7 +296,7 @@ impl Launcher {
                                 });
                             }
                             SettingPage::Language => self.language_settings(ui, right_width, page_height),
-                            SettingPage::Appearance => self.appearance_settings(ui),
+                            SettingPage::Appearance => settings_scroll_frame(ui, "settings_appearance_scroll", right_width, page_height, |ui| self.appearance_settings(ui)),
                             SettingPage::Minecraft => self.minecraft_settings(ui, right_width, page_height),
                             SettingPage::Java => self.java_settings(ui, right_width, page_height),
                             SettingPage::Accounts => self.account_settings(ui, right_width, page_height),
@@ -409,7 +413,9 @@ impl Launcher {
                     self.editor_tab_caches = EditorTabCaches::default();
                     self.instance_badges.clear();
                 }
-                if sorting_changed || switched {
+                // LastLaunch takes effect on the next model load. Saving
+                // that preference alone leaves the current grid in place.
+                if switched || (sorting_changed && self.preferences.instance_sorting != "By last launched") {
                     self.reload();
                 }
                 let bad_pinned =
@@ -488,11 +494,6 @@ impl Launcher {
                 "Open Edit window on instance double-click",
             )
             .on_hover_text(tr("Opens the edit instance window on double-clicking an instance instead of running the instance."));
-            prism_checkbox(
-                ui,
-                &mut self.preferences.detach_dialogs,
-                "Open dialogs in separate windows",
-            );
         });
         ui.add_space(8.0);
         settings_group_box(ui, "Updater", |ui| {
@@ -794,13 +795,13 @@ impl Launcher {
 
     pub(super) fn language_settings(&mut self, ui: &mut Ui, width: f32, height: f32) {
         // Leave room for the regional standards checkbox and its spacing above the footer.
-        self.render_language_selector(ui, width, height - 12.0, true);
+        self.render_language_selector(ui, width, height - 12.0);
     }
 
-    pub(super) fn render_language_selector(&mut self, ui: &mut Ui, width: f32, height: f32, show_refresh: bool) {
+    pub(super) fn render_language_selector(&mut self, ui: &mut Ui, width: f32, height: f32) {
         let show_status = self.localization.loading || self.localization.error.is_some()
             || self.localization.languages.iter().any(|lang| lang.id == self.preferences.language && !lang.local);
-        let table_h = (height - if show_refresh || show_status { 90.0 } else { 66.0 }).max(140.0);
+        let table_h = (height - if show_status { 90.0 } else { 66.0 }).max(140.0);
         let col_comp = 108.0_f32;
         let col_lang = (width - col_comp - 8.0).max(120.0);
         let (highlight_bg, highlight_fg) = Self::prism_highlight_colors(ui.visuals());
@@ -893,11 +894,8 @@ impl Launcher {
                 }
             },
         ));
-        if show_refresh || show_status {
+        if show_status {
             ui.horizontal(|ui| {
-                if show_refresh && ui.add_enabled(!self.localization.loading, egui::Button::new(tr("Refresh"))).clicked() {
-                    self.localization.refresh();
-                }
                 if self.localization.loading {
                     ui.spinner();
                     ui.label(tr("Downloading translations..."));
@@ -919,6 +917,18 @@ impl Launcher {
             &mut self.preferences.use_system_locale,
             "Use system regional standards",
         );
+    }
+
+    // Theme changes take effect immediately, independently of the other settings draft.
+    fn persist_appearance_selection(&mut self) {
+        if let Some(saved) = &mut self.settings_backup {
+            saved.theme = self.preferences.theme.clone();
+            saved.theme_name.clone_from(&self.preferences.theme_name);
+            saved.icon_theme.clone_from(&self.preferences.icon_theme);
+            if let Err(err) = saved.write(&self.store.root) {
+                self.show_error(err);
+            }
+        }
     }
 
     pub(super) fn render_theme_and_icon_selectors(&mut self, ui: &mut Ui) {
@@ -960,6 +970,7 @@ impl Launcher {
                                 self.preferences.theme =
                                     Self::theme_pref_for_id(&desc.id, resolved.color_scheme);
                                 self.apply_theme(ui.ctx());
+                                self.persist_appearance_selection();
                             }
                         }
                     });
@@ -1005,6 +1016,7 @@ impl Launcher {
                 super::accessibility::combo_value(&response.response, &tr("Icons:"), &selected_icon_label);
                 if icons_changed {
                     self.artwork.set_icon_theme(ui.ctx(), &self.preferences.icon_theme);
+                    self.persist_appearance_selection();
                 }
                 if ui.add_sized([btn_w, 22.0], egui::Button::new(tr("Open Folder"))).clicked() {
                     self.open_subfolder("iconthemes");
@@ -1117,7 +1129,7 @@ impl Launcher {
                             ui.add_space(2.0);
                             ui.horizontal(|ui| {
                                 ui.label(tr("Window Size:"));
-                                if settings_spinbox(
+                                settings_spinbox(
                                     ui,
                                     &mut self.preferences.window_width,
                                     SpinboxSpec {
@@ -1126,11 +1138,9 @@ impl Launcher {
                                         width: 76.0,
                                         ..Default::default()
                                     },
-                                ) {
-                                    self.preferences.default_window_size_applied = true;
-                                }
+                                );
                                 ui.label("×");
-                                if settings_spinbox(
+                                settings_spinbox(
                                     ui,
                                     &mut self.preferences.window_height,
                                     SpinboxSpec {
@@ -1139,9 +1149,7 @@ impl Launcher {
                                         width: 76.0,
                                         ..Default::default()
                                     },
-                                ) {
-                                    self.preferences.default_window_size_applied = true;
-                                }
+                                );
                                 ui.label(tr("pixels"));
                             });
                             ui.add_space(4.0);
@@ -1248,15 +1256,9 @@ impl Launcher {
                     ui.horizontal(|ui| {
                         let btn_size = vec2(74.0, 22.0);
                         if ui.add(egui::Button::new(tr("Add")).min_size(btn_size)).clicked() {
-                            self.preferences.env_vars.push(("ENV_VAR".into(), "value".into()));
-                            self.selected_env_var_idx = Some(self.preferences.env_vars.len() - 1);
+                            self.selected_env_var_idx = Some(add_environment_variable(&mut self.preferences.env_vars));
                         }
-                        let can_remove = self
-                            .selected_env_var_idx
-                            .is_some_and(|i| i < self.preferences.env_vars.len());
-                        if ui
-                            .add_enabled(can_remove, egui::Button::new(tr("Remove")).min_size(btn_size))
-                            .clicked()
+                        if ui.add(egui::Button::new(tr("Remove")).min_size(btn_size)).clicked()
                             && let Some(idx) = self.selected_env_var_idx.take()
                             && idx < self.preferences.env_vars.len()
                         {
@@ -1264,11 +1266,7 @@ impl Launcher {
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
-                                .add_enabled(
-                                    !self.preferences.env_vars.is_empty(),
-                                    egui::Button::new(tr("Clear")).min_size(btn_size),
-                                )
-                                .clicked()
+                                .add(egui::Button::new(tr("Clear")).min_size(btn_size)).clicked()
                             {
                                 self.preferences.env_vars.clear();
                                 self.selected_env_var_idx = None;
@@ -1346,20 +1344,20 @@ impl Launcher {
                                 .changed()
                             {
                                 self.java_test_request = None;
-                                self.java_test_status = None;
                             }
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 if ui.add(egui::Button::new(tr("Detect")).min_size(vec2(75.0, 22.0))).clicked() {
                                     self.start_java_discovery(ui.ctx());
-                                    self.java_subtab = JavaSubTab::Installations;
+                                    self.pending_settings_modal = Some(SettingsMessageModal::SelectJava {
+                                        major: None, list: Default::default(),
+                                    });
                                 }
                                 if ui.add(egui::Button::new(tr("Browse")).min_size(vec2(75.0, 22.0))).clicked()
-                                    && let Some(picked) = rfd::FileDialog::new().pick_file()
+                                    && let Some(picked) = java_discovery::java_file_dialog(None, &self.preferences.java).pick_file()
                                 {
-                                    self.preferences.java = picked.to_string_lossy().into_owned();
+                                    self.preferences.java = super::display_path(&picked);
                                     self.java_test_request = None;
-                                    self.java_test_status = None;
                                 }
                             });
                             ui.add_space(4.0);
@@ -1414,16 +1412,18 @@ impl Launcher {
                                                 }
                                             }
                                             if ui.add_sized([btn_w, 22.0], egui::Button::new(tr("Browse"))).clicked()
-                                                && let Some(picked) = rfd::FileDialog::new().pick_file()
+                                                && let Some(picked) = java_discovery::java_file_dialog(Some(major), &path).pick_file()
                                             {
                                                 self.preferences.pinned_java_paths.insert(
                                                     key.clone(),
-                                                    picked.to_string_lossy().into_owned(),
+                                                    super::display_path(&picked),
                                                 );
                                             }
                                             if ui.add_sized([btn_w, 22.0], egui::Button::new(tr("Detect"))).clicked() {
                                                 self.start_java_discovery(ui.ctx());
-                                                self.java_subtab = JavaSubTab::Installations;
+                                                self.pending_settings_modal = Some(SettingsMessageModal::SelectJava {
+                                                    major: Some(major), list: Default::default(),
+                                                });
                                             }
                                         });
                                     }
@@ -1455,7 +1455,6 @@ impl Launcher {
                                             self.preferences.launch_settings(),
                                         );
                                         self.java_test_request = Some(id);
-                                        self.java_test_status = None;
                                     }
                                 }
                             });
@@ -1464,14 +1463,6 @@ impl Launcher {
                                     ui.spinner();
                                     ui.label(tr("Testing Java…"));
                                 });
-                            } else if let Some(status) = &self.java_test_status {
-                                ui.add_space(2.0);
-                                let color = if self.java_test_ok {
-                                    self.active_theme.status_ok_color()
-                                } else {
-                                    ui.visuals().error_fg_color
-                                };
-                                ui.colored_label(color, status);
                             }
                         });
                         ui.add_space(8.0);
@@ -1497,7 +1488,6 @@ impl Launcher {
                                 ) {
                                     self.preferences.min_mb = Some(min);
                                     self.java_test_request = None;
-                                    self.java_test_status = None;
                                 }
                                 ui.label(tr("(-Xms)"));
                             });
@@ -1517,7 +1507,6 @@ impl Launcher {
                                 ) {
                                     self.preferences.max_mb = Some(max);
                                     self.java_test_request = None;
-                                    self.java_test_status = None;
                                 }
                                 ui.label(tr("(-Xmx)"));
                             });
@@ -1557,13 +1546,12 @@ impl Launcher {
                             if ui
                                 .add(
                                     egui::TextEdit::multiline(&mut self.preferences.jvm_args)
-                                        .desired_rows(3)
+                                        .desired_rows(7)
                                         .desired_width(ui.available_width()),
                                 )
                                 .changed()
                             {
                                 self.java_test_request = None;
-                                self.java_test_status = None;
                             }
                         });
                     });
@@ -1606,16 +1594,12 @@ impl Launcher {
                     self.start_msa_login(ctx, client_id, msa_login_dialog::MsaLoginContext::SettingsAccounts);
                 }
             }
-            AddOffline if !self.accounts.iter().any(Account::owns_minecraft) => {
-                self.pending_settings_modal = Some(SettingsMessageModal::Notice {
-                    id: "settings-offline-account",
-                    title: "Error".into(),
-                    icon: MessageBoxIcon::Warning,
-                    body: "You must add a Microsoft account that owns Minecraft before you can add an offline account.\n\nIf you have lost your account you can contact Microsoft for support.".into(),
-                    state: MessageBoxState::default(),
-                });
+            AddOffline => {
+                self.show_offline_account_input = true;
+                self.focus_offline_name = true;
+                self.offline_name_input.clear();
+                self.offline_name_allow_invalid = false;
             }
-            AddOffline => self.show_offline_account_input = true,
             Refresh => {
                 if let Some(key) = key {
                     if crate::build_config::msa_client_id(Some(&self.preferences.msa_client_id_override)).is_some() {
@@ -1657,8 +1641,7 @@ impl Launcher {
         let mut pending_action = None;
         let btn_col_w = 102.0_f32;
         let table_w = (width - btn_col_w - 6.0).max(180.0);
-        let offline_panel_h = if self.show_offline_account_input { 84.0 } else { 0.0 };
-        let table_h = (height - offline_panel_h).max(120.0);
+        let table_h = height.max(120.0);
         let col_type = 54.0_f32;
         let col_status = 74.0_f32;
         let col_user = (table_w - col_type - col_status - 8.0).max(90.0);
@@ -1848,47 +1831,43 @@ impl Launcher {
                 if let Some(uuid) = toggle_default_uuid.or(set_default_uuid) {
                     self.set_active_account(uuid);
                 }
-                if self.show_offline_account_input {
-                    ui.add_space(6.0);
-                    settings_group_box(ui, "Add Offline Account", |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(tr("Username:"));
-                            let field_w = (ui.available_width() - 190.0).max(110.0);
-                            let edit = ui.add(
-                                egui::TextEdit::singleline(&mut self.offline_name_input).desired_width(field_w),
-                            );
-                            let enter = pressed_enter(ui, &edit);
-                            let valid = auth::valid_demo_name(
-                                self.offline_name_input.trim(),
-                                self.offline_name_allow_invalid,
-                            );
-                            if (ui.add_enabled(valid, egui::Button::new(tr("Add")).min_size(vec2(56.0, 22.0))).clicked() || enter)
-                                && valid
-                            {
-                                match auth::add_offline(&self.store.root, &self.offline_name_input) {
-                                    Ok(acc) => {
-                                        self.load_accounts();
-                                        if self.accounts.len() == 1
-                                            && self.accounts[0].uuid == acc.uuid
-                                            && self.preferences.active_account.is_empty()
-                                        {
-                                            self.set_active_account(acc.uuid);
-                                        }
-                                        self.offline_name_input.clear();
-                                        self.offline_name_allow_invalid = false;
-                                        self.show_offline_account_input = false;
-                                        self.flash = "Offline account added.".into();
-                                    }
-                                    Err(err) => self.show_error(err),
-                                }
-                            }
-                            if ui.add(egui::Button::new(tr("Cancel")).min_size(vec2(58.0, 22.0))).clicked() {
-                                self.show_offline_account_input = false;
-                                self.offline_name_allow_invalid = false;
-                            }
-                        });
+                if self.show_offline_account_input && ui.is_enabled() {
+                    let modal = egui::Modal::new(egui::Id::new("account_offline_name")).show(ui.ctx(), |ui| {
+                        ui.set_width((ui.ctx().screen_rect().width() - 60.0).clamp(160.0, 350.0));
+                        ui.heading(tr("Add Offline Account"));
+                        ui.label(tr("Username:"));
+                        let edit = super::dialogs::player_name_edit(ui, &mut self.offline_name_input,
+                            self.offline_name_allow_invalid, &mut self.focus_offline_name);
                         ui.checkbox(&mut self.offline_name_allow_invalid, tr("Allow invalid usernames"));
+                        let valid = auth::valid_demo_name(&self.offline_name_input, self.offline_name_allow_invalid);
+                        let enter = pressed_enter(ui, &edit);
+                        dialog_buttons(ui, |ui| (
+                            (ui.add_enabled(valid, egui::Button::new(tr("OK"))).clicked() || enter) && valid,
+                            ui.button(tr("Cancel")).clicked(),
+                        ))
                     });
+                    let (ok, cancel) = modal.inner;
+                    if cancel || super::dialog_escape(ui.ctx(), &modal) {
+                        self.show_offline_account_input = false;
+                        self.offline_name_input.clear();
+                        self.offline_name_allow_invalid = false;
+                    } else if ok {
+                        match auth::add_offline(&self.store.root, &self.offline_name_input) {
+                            Ok(acc) => {
+                                self.load_accounts();
+                                if self.accounts.len() == 1 && self.accounts[0].uuid == acc.uuid
+                                    && self.preferences.active_account.is_empty()
+                                {
+                                    self.set_active_account(acc.uuid);
+                                }
+                                self.offline_name_input.clear();
+                                self.offline_name_allow_invalid = false;
+                                self.show_offline_account_input = false;
+                                self.flash = "Offline account added.".into();
+                            }
+                            Err(err) => self.show_error(err),
+                        }
+                    }
                 }
             });
 
@@ -2107,7 +2086,11 @@ impl Launcher {
     }
 
     pub(super) fn curseforge_client(&self) -> Result<CurseForgeClient> {
-        let key = self.preferences.flame_key_override.trim();
+        Self::curseforge_client_for(&self.preferences.flame_key_override)
+    }
+
+    pub(super) fn curseforge_client_for(key: &str) -> Result<CurseForgeClient> {
+        let key = key.trim();
         if key.is_empty() {
             CurseForgeClient::from_config()
         } else {
@@ -2127,7 +2110,7 @@ impl Launcher {
                     egui::TextEdit::singleline(&mut self.preferences.text_editor_path),
                 );
                 if ui.add_sized([btn_w, 22.0], egui::Button::new(tr("Browse"))).clicked()
-                    && let Some(picked) = rfd::FileDialog::new().pick_file()
+                    && let Some(picked) = rfd::FileDialog::new().set_title(tr("Text Editor")).pick_file()
                 {
                     if is_executable_file(&picked) {
                         self.preferences.text_editor_path = picked.to_string_lossy().into_owned();
@@ -2162,9 +2145,14 @@ impl Launcher {
                     egui::TextEdit::singleline(&mut self.preferences.jprofiler_path),
                 );
                 if ui.add_sized([btn_w, 22.0], egui::Button::new(tr("Browse"))).clicked()
-                    && let Some(picked) = rfd::FileDialog::new().pick_folder()
+                    && let Some(picked) = rfd::FileDialog::new().set_title(tr("JProfiler Folder")).pick_folder()
                 {
-                    self.preferences.jprofiler_path = picked.to_string_lossy().into_owned();
+                    let path = super::display_path(&picked);
+                    if let Err(reason) = validate_profiler_path("JProfiler", &path) {
+                        self.profiler_path_error("JProfiler", reason);
+                    } else {
+                        self.preferences.jprofiler_path = path;
+                    }
                 }
             });
             ui.horizontal(|ui| {
@@ -2187,9 +2175,14 @@ impl Launcher {
                     egui::TextEdit::singleline(&mut self.preferences.visualvm_path),
                 );
                 if ui.add_sized([btn_w, 22.0], egui::Button::new(tr("Browse"))).clicked()
-                    && let Some(picked) = rfd::FileDialog::new().pick_file()
+                    && let Some(picked) = rfd::FileDialog::new().set_title(tr("VisualVM Executable")).pick_file()
                 {
-                    self.preferences.visualvm_path = picked.to_string_lossy().into_owned();
+                    let path = super::display_path(&picked);
+                    if let Err(reason) = validate_profiler_path("VisualVM", &path) {
+                        self.profiler_path_error("VisualVM", reason);
+                    } else {
+                        self.preferences.visualvm_path = path;
+                    }
                 }
             });
             ui.horizontal(|ui| {
@@ -2208,16 +2201,15 @@ impl Launcher {
                 Command supports the ${WORLD_PATH} placeholder.",
             );
             ui.add_space(4.0);
+            let mut focus_new_name = None;
             ui.horizontal(|ui| {
                 if ui.add(egui::Button::new(tr("Add")).min_size(vec2(75.0, 22.0))).clicked() {
                     self.preferences.world_tools.push((String::new(), String::new()));
                     self.selected_world_tool_idx = Some(self.preferences.world_tools.len() - 1);
+                    focus_new_name = self.selected_world_tool_idx;
                 }
-                let can_remove = self
-                    .selected_world_tool_idx
-                    .is_some_and(|i| i < self.preferences.world_tools.len());
                 if ui
-                    .add_enabled(can_remove, egui::Button::new(tr("Remove")).min_size(vec2(75.0, 22.0)))
+                    .add(egui::Button::new(tr("Remove")).min_size(vec2(75.0, 22.0)))
                     .clicked()
                     && let Some(idx) = self.selected_world_tool_idx.take()
                     && idx < self.preferences.world_tools.len()
@@ -2228,7 +2220,7 @@ impl Launcher {
             ui.add_space(4.0);
             let table_w = ui.available_width().max(160.0);
             let col_browse = 36.0_f32;
-            let col_name = 136.0_f32;
+            let col_name = 150.0_f32;
             let col_cmd = (table_w - col_name - col_browse - 8.0).max(100.0);
             let (highlight_bg, _) = Self::prism_highlight_colors(ui.visuals());
             let (base_bg, alt_bg) = Self::prism_base_colors(ui.visuals());
@@ -2259,12 +2251,16 @@ impl Launcher {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             let r1 = ui.add_sized([col_name - 6.0, 20.0], egui::TextEdit::singleline(name));
+                            if focus_new_name == Some(idx) {
+                                r1.request_focus();
+                                r1.scroll_to_me(None);
+                            }
                             let r2 = ui.add_sized([col_cmd - 10.0, 20.0], egui::TextEdit::singleline(cmd));
                             if r1.gained_focus() || r2.gained_focus() || r1.clicked() || r2.clicked() {
                                 self.selected_world_tool_idx = Some(idx);
                             }
                             if ui.add_sized([30.0, 20.0], egui::Button::new("...")).clicked()
-                                && let Some(picked) = rfd::FileDialog::new().pick_file()
+                                && let Some(picked) = world_tool_picker().pick_file()
                             {
                                 if is_executable_file(&picked) {
                                     *cmd = format!(
@@ -2380,6 +2376,13 @@ impl Launcher {
             return;
         };
         match &mut modal {
+            SettingsMessageModal::SelectJava { major, list } => {
+                match self.java_picker(ctx, *major, list, parent_enabled) {
+                    java_discovery::JavaChoice::Pending => self.pending_settings_modal = Some(modal),
+                    java_discovery::JavaChoice::Accept(runtime) => self.apply_java_choice(runtime, *major),
+                    java_discovery::JavaChoice::Cancel => {}
+                }
+            }
             SettingsMessageModal::ConfirmInstanceFolder { choice, warning, state } => {
                 let spec = MessageBoxSpec::warning(
                     "settings-confirm-instance-folder",
@@ -2602,7 +2605,6 @@ impl Launcher {
             "JProfiler" => &self.preferences.jprofiler_path,
             _ => &self.preferences.visualvm_path,
         };
-        self.flash = check_tool_path(tool, configured);
         match validate_profiler_path(tool, configured) {
             Ok(()) => {
                 self.pending_settings_modal = Some(SettingsMessageModal::Notice {
@@ -2613,16 +2615,18 @@ impl Launcher {
                     state: MessageBoxState::default(),
                 });
             }
-            Err(msg) => {
-                self.pending_settings_modal = Some(SettingsMessageModal::Notice {
-                    id: "settings-profiler-check",
-                    title: "Error".to_owned(),
-                    icon: MessageBoxIcon::Critical,
-                    body: format!("Error while checking {tool} install:\n{msg}"),
-                    state: MessageBoxState::default(),
-                });
-            }
+            Err(msg) => self.profiler_path_error(tool, msg),
         }
+    }
+
+    fn profiler_path_error(&mut self, tool: &str, msg: String) {
+        self.pending_settings_modal = Some(SettingsMessageModal::Notice {
+            id: "settings-profiler-check",
+            title: tr("Error").into_owned(),
+            icon: MessageBoxIcon::Critical,
+            body: format!("Error while checking {tool} install:\n{msg}"),
+            state: MessageBoxState::default(),
+        });
     }
 }
 
@@ -2746,20 +2750,71 @@ pub(in crate::ui) fn unresolvable_pinned_java_paths(
     bad
 }
 
-pub(in crate::ui) fn validate_profiler_path(tool: &str, configured: &str) -> std::result::Result<(), String> {
+pub(super) fn add_environment_variable(vars: &mut Vec<(String, String)>) -> usize {
+    vars.sort_by(|a, b| a.0.cmp(&b.0));
+    let index = vars.partition_point(|(name, _)| name.as_str() <= "ENV_VAR");
+    vars.insert(index, ("ENV_VAR".into(), "value".into()));
+    index
+}
+
+fn world_tool_picker() -> rfd::FileDialog {
+    let picker = rfd::FileDialog::new().set_title(tr("Select Executable"));
+    #[cfg(windows)]
+    let picker = picker.add_filter(tr("Executables"), &["exe", "bat"]);
+    picker.add_filter(tr("All Files"), &["*"])
+}
+
+pub(super) fn validate_profiler_path(tool: &str, configured: &str) -> std::result::Result<(), String> {
     let trimmed = configured.trim();
     if trimmed.is_empty() {
-        return Err(format!("{tool} path is not configured."));
+        return Err(tr("Empty path").into_owned());
     }
     let path = Path::new(trimmed);
-    if !path.exists() {
-        return Err(format!("{tool} was not found at {trimmed}."));
-    }
     match tool {
-        "JProfiler" if !path.is_dir() => Err(format!("Invalid JProfiler install: {trimmed}")),
-        "VisualVM" if !path.is_file() => Err(format!("Invalid path to VisualVM: {trimmed}")),
+        "JProfiler" if !path.is_dir() => Err(tr("Path does not exist").into_owned()),
+        "JProfiler" => {
+            let bin = path.join("bin");
+            if !bin.join("agent.jar").is_file()
+                || !(bin.join("jprofiler").is_file() || bin.join("jprofiler.exe").is_file())
+            {
+                return Err(tr("Invalid JProfiler install").into_owned());
+            }
+            Ok(())
+        }
+        "VisualVM" if !is_executable_file(path)
+            || !path.file_name().is_some_and(|name| name.to_string_lossy().contains("visualvm")) =>
+            Err(tr("Invalid path to VisualVM").into_owned()),
         _ => Ok(()),
     }
+}
+
+#[test]
+fn profiler_checks_require_upstream_files_and_messages() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().to_string_lossy();
+    for tool in ["VisualVM", "JProfiler"] {
+        assert_eq!(validate_profiler_path(tool, "").unwrap_err(), "Empty path");
+    }
+    assert_eq!(validate_profiler_path("JProfiler", &format!("{root}/absent")).unwrap_err(), "Path does not exist");
+    assert_eq!(validate_profiler_path("JProfiler", &root).unwrap_err(), "Invalid JProfiler install");
+    let bin = temp.path().join("bin");
+    std::fs::create_dir(&bin)?;
+    std::fs::write(bin.join("jprofiler.exe"), [])?;
+    assert!(validate_profiler_path("JProfiler", &root).is_err());
+    std::fs::write(bin.join("agent.jar"), [])?;
+    assert!(validate_profiler_path("JProfiler", &root).is_ok());
+    for name in ["jprofiler.exe", "missing-visualvm.exe"] {
+        assert_eq!(validate_profiler_path("VisualVM", &bin.join(name).to_string_lossy()).unwrap_err(), "Invalid path to VisualVM");
+    }
+    let executable = bin.join("visualvm.exe");
+    std::fs::write(&executable, [])?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))?;
+    }
+    assert!(validate_profiler_path("VisualVM", &executable.to_string_lossy()).is_ok());
+    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -2843,6 +2898,31 @@ pub(in crate::ui) fn runtime_is_64bit(runtime: &crate::java_detector::JavaRuntim
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appearance_changes_survive_cancel_without_saving_unrelated_edits() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, Store::new(root.path().into())?);
+        let saved_warning = launcher.preferences.warn_low_memory;
+        launcher.settings_backup = Some(launcher.preferences.clone());
+        launcher.preferences.warn_low_memory = !saved_warning;
+        launcher.preferences.theme_name = "Bright".into();
+        launcher.preferences.theme = Theme::Light;
+        launcher.apply_theme(&ctx);
+        launcher.persist_appearance_selection();
+        assert_eq!(Preferences::read(root.path())?.theme_name, "Bright");
+        launcher.preferences.icon_theme = "Material (White)".into();
+        launcher.apply_theme(&ctx);
+        launcher.persist_appearance_selection();
+        launcher.restore_settings_backup(&ctx);
+        for prefs in [&launcher.preferences, &Preferences::read(root.path())?] {
+            assert_eq!(prefs.warn_low_memory, saved_warning);
+            assert_eq!(prefs.theme_name, "Bright");
+            assert_eq!(prefs.icon_theme, "Material (White)");
+        }
+        Ok(())
+    }
 
     #[test]
     fn jvm_args_warning_detects_heap_and_version_flags() {

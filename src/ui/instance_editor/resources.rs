@@ -32,6 +32,8 @@ use crate::instances::resources::{
     set_update_lock, toggle_resource_enabled, write_column_sizes, write_column_visibility,
 };
 
+mod provider;
+
 const MAX_SYNC_PARSE_COLD: usize = 8;
 const MAX_ICON_DECODES_PER_FRAME: usize = 16;
 const MAX_FAILED_RESOURCE_ICONS: usize = 2048;
@@ -72,6 +74,9 @@ pub(in crate::ui) struct ResourcesPageState {
     active_revision: u64,
     scan_error: Option<String>,
     selected_paths: BTreeSet<PathBuf>,
+    // Qt retains the current details pane until the selection changes. This
+    // snapshot is for that pane and Change Version only, never update checks.
+    reset_selection: Option<Arc<ResourceEntry>>,
     last_clicked_path: Option<PathBuf>,
     search_text: String,
     sort_col: Option<(usize, bool)>,
@@ -90,6 +95,7 @@ pub(in crate::ui) struct ResourcesPageState {
     confirm_reset_meta: Option<(ResourceKind, PathBuf, Vec<ResourceEntry>, MessageBoxState)>,
     confirm_missing_loader: Option<(Instance, ResourceKind, PathBuf, PendingModLoaderAction, MessageBoxState)>,
     confirm_update: Option<PendingRunningUpdate>,
+    provider_prompt: Option<provider::Pending>,
     confirm_change_version: Option<PendingRunningChangeVersion>,
     export_dialog: Option<ExportModListModal>,
     pub(in crate::ui) update_check_request: Option<(u64, PathBuf, ResourceKind)>,
@@ -194,6 +200,7 @@ impl ResourcesPageState {
             || self.confirm_reset_meta.is_some()
             || self.confirm_missing_loader.is_some()
             || self.confirm_update.is_some()
+            || self.provider_prompt.is_some()
             || self.confirm_change_version.is_some()
             || self.export_dialog.is_some()
             || self.info_popup.is_some()
@@ -210,7 +217,23 @@ impl ResourcesPageState {
         self.dirty_keys.insert((folder.to_path_buf(), kind));
     }
 
+    fn retained_selection(&mut self, selected: &[&ResourceEntry]) -> Option<Arc<ResourceEntry>> {
+        let saved = self.reset_selection.as_ref()?;
+        if let [current] = selected
+            && current.path == saved.path
+            && current.size_bytes == saved.size_bytes
+            && current.modified_epoch == saved.modified_epoch
+            && current.enabled == saved.enabled
+            && current.meta.is_none()
+        {
+            return Some(Arc::clone(saved));
+        }
+        self.reset_selection = None;
+        None
+    }
+
     pub(in crate::ui) fn clear_selection_and_modals(&mut self) {
+        self.reset_selection = None;
         self.selected_paths.clear();
         self.last_clicked_path = None;
         self.search_text.clear();
@@ -221,6 +244,7 @@ impl ResourcesPageState {
         self.confirm_reset_meta = None;
         self.confirm_missing_loader = None;
         self.confirm_update = None;
+        self.provider_prompt = None;
         self.confirm_change_version = None;
         self.export_dialog = None;
         self.info_popup = None;
@@ -778,7 +802,7 @@ impl Launcher {
             .as_ref()
             .expect("resource view_cache initialized");
         let counts = resource_counts(
-            page_state.entries.len(),
+            kind, page_state.entries.len(),
             view_cache.index.enabled_count,
             (!page_state.search_text.is_empty()).then_some(view_cache.visible_indices.len()),
             selected_count,
@@ -857,14 +881,16 @@ impl Launcher {
         let mut remaining_icon_decodes = MAX_ICON_DECODES_PER_FRAME;
         let mut row_textures = Vec::new();
 
-        let state = &self.editor_page_state.resource_page;
+        let state = &mut self.editor_page_state.resource_page;
         let selected_entries: Vec<_> = if state.selected_paths.is_empty() {
             Vec::new()
         } else {
             entries_snapshot.iter().filter(|entry| state.selected_paths.contains(&entry.path)).collect()
         };
-        let current_entry = state.last_clicked_path.as_ref()
-            .and_then(|path| selected_entries.iter().copied().find(|e| &e.path == path))
+        let retained = state.retained_selection(&selected_entries);
+        let current_entry = retained.as_deref()
+            .or_else(|| state.last_clicked_path.as_ref()
+                .and_then(|path| selected_entries.iter().copied().find(|e| &e.path == path)))
             .or_else(|| selected_entries.first().copied());
 
         let fallback_icon = self.artwork.glyphs.get(match kind {
@@ -873,12 +899,21 @@ impl Launcher {
             ResourceKind::ResourcePacks | ResourceKind::TexturePacks => "resourcepacks",
             ResourceKind::ShaderPacks => "shaderpacks",
         }).map(egui::TextureHandle::id);
+        let fabric = self.artwork.glyphs.get("fabricmc").map(egui::TextureHandle::id);
+        let quilt = self.artwork.glyphs.get("quiltmc").map(egui::TextureHandle::id);
+        let neo = self.artwork.glyphs.get("neoforged").map(egui::TextureHandle::id);
+        let default_icon = |entry: &ResourceEntry| match entry.mod_loader.as_str() {
+            "Fabric" => fabric.or(fallback_icon),
+            "Quilt" => quilt.or(fallback_icon),
+            "NeoForge" => neo.or(fallback_icon),
+            _ => fallback_icon,
+        };
         let mut info_content = current_entry.map(resource_info_frame).unwrap_or_default();
         let info_texture = current_entry.and_then(|entry| {
             resource_icon(ui.ctx(), &mut self.editor_tab_caches, &folder, entry, &mut remaining_icon_decodes)
         });
         if current_entry.is_some() {
-            info_content.icon = info_texture.as_ref().map(egui::TextureHandle::id).or(fallback_icon);
+            info_content.icon = info_texture.as_ref().map(egui::TextureHandle::id).or_else(|| current_entry.and_then(default_icon));
         }
 
         let mut widebar_buttons = vec![
@@ -930,7 +965,7 @@ impl Launcher {
             .iter()
             .any(|e| e.meta.as_ref().is_some_and(|m| m.lock_update));
         let can_update = !entries_snapshot.is_empty() && !all_sel_locked;
-        let can_change_version = selected_entries.len() == 1 && selected_entries[0].meta.is_some();
+        let can_change_version = selected_entries.len() == 1 && current_entry.is_some_and(|e| e.meta.is_some());
         let has_homepage = selected_entries.iter().any(|e| !e.effective_homepage().is_empty());
 
         let draw_button = |ui: &mut Ui, width, label, enabled| match width {
@@ -1118,7 +1153,7 @@ impl Launcher {
                     |ui, vis_pos, col_widths, row_w| {
                         let entry_idx = visible_indices[vis_pos];
                         let entry = &entries_snapshot[entry_idx];
-                        let mut row_icon = fallback_icon;
+                        let mut row_icon = default_icon(entry);
                         if show_images
                             && let Some(texture) = resource_icon(
                                 ui.ctx(), &mut self.editor_tab_caches, &folder, entry, &mut remaining_icon_decodes,
@@ -1522,13 +1557,17 @@ impl Launcher {
 
         // Execute deferred action
         if let Some(action) = pending_action {
+            let targets = match (action, retained.as_deref()) {
+                (ResourceAction::ChangeVersion, Some(entry)) => vec![entry.clone()],
+                _ => selected_entries.into_iter().cloned().collect(),
+            };
             self.handle_resource_action(
                 ui.ctx(),
                 instance,
                 kind,
                 &folder,
                 action,
-                &selected_entries.into_iter().cloned().collect::<Vec<_>>(),
+                &targets,
                 &entries_snapshot,
             );
         }
@@ -1537,6 +1576,12 @@ impl Launcher {
             ui.ctx().request_repaint();
         }
         self.render_resource_modals(ui.ctx(), instance, ui.is_enabled());
+    }
+
+    fn quick_access_mods_dir(&self) -> anyhow::Result<PathBuf> {
+        let start = self.configured_folder(&self.preferences.mods_folder, "mods");
+        fs::create_dir_all(&start)?;
+        Ok(start)
     }
 
     fn invalidate_resource_folder(&mut self, folder: &Path, kind: ResourceKind) {
@@ -1806,6 +1851,10 @@ impl Launcher {
                     match reset_update_metadata(folder, &refs) {
                         Ok(n) => {
                             self.invalidate_resource_folder(folder, kind);
+                            if n > 0 {
+                                self.editor_page_state.resource_page.reset_selection =
+                                    Some(Arc::new(selected[0].clone()));
+                            }
                             self.flash = format!("Reset metadata for {n} item(s).");
                         }
                         Err(err) => self.show_error(err),
@@ -1860,7 +1909,17 @@ impl Launcher {
             ResourceAction::AddFile => {
                 let disabled_extensions = kind.extensions().iter().map(|extension| format!("{extension}.disabled"))
                     .collect::<Vec<_>>();
-                if let Some(files) = rfd::FileDialog::new()
+                let mut picker = rfd::FileDialog::new();
+                if kind.is_mod_like() {
+                    match self.quick_access_mods_dir() {
+                        Ok(start) => picker = picker.set_directory(start),
+                        Err(error) => {
+                            self.show_error(error);
+                            return;
+                        }
+                    }
+                }
+                if let Some(files) = picker
                     .set_title(format!("Select {}", kind.display_name()))
                     .add_filter(kind.display_name(), kind.extensions())
                     .add_filter(format!("Disabled {}", kind.display_name()), &disabled_extensions)
@@ -2028,8 +2087,12 @@ impl Launcher {
         }
     }
 
-    pub(in crate::ui) fn receive_resource_update_event(&mut self, event: ResourceUpdateCheckEvent) {
+    pub(in crate::ui) fn receive_resource_update_event(&mut self, ctx: &Context, event: ResourceUpdateCheckEvent) {
         let (id, report_opt) = match event {
+            ResourceUpdateCheckEvent::Identified(id, entries) => {
+                self.finish_provider_lookup(ctx, id, entries);
+                return;
+            }
             ResourceUpdateCheckEvent::Completed(id, report) => (id, Some(report)),
             ResourceUpdateCheckEvent::Cancelled(id) => (id, None),
         };
@@ -2043,6 +2106,7 @@ impl Launcher {
             return;
         }
         self.editor_page_state.resource_page.update_check_request = None;
+        self.editor_page_state.resource_page.provider_prompt = None;
         let aborted = self
             .active_progress
             .as_ref()
@@ -2138,12 +2202,24 @@ impl Launcher {
         include_deps: bool,
         flame_client: Option<CurseForgeClient>,
     ) {
-        let use_all = selected.is_empty();
-        let targets = if use_all {
-            all_entries.to_vec()
-        } else {
-            selected.to_vec()
+        let request = PendingRunningUpdate {
+            instance: instance.clone(), kind, folder: folder.to_owned(),
+            selected: selected.to_vec(), all_entries: all_entries.to_vec(), loaders,
+            channel, include_deps, flame_client, msg_state: MessageBoxState::default(),
         };
+        let targets = if selected.is_empty() { all_entries } else { selected };
+        if targets.iter().any(|e| !e.is_dir && e.meta.is_none()) {
+            self.editor_page_state.resource_page.provider_prompt = Some(provider::Pending::new(request));
+        } else {
+            self.run_resource_update_check(ctx, request, targets.to_vec());
+        }
+    }
+
+    fn run_resource_update_check(&mut self, ctx: &Context, request: PendingRunningUpdate, targets: Vec<ResourceEntry>) {
+        let PendingRunningUpdate {
+            instance, kind, folder, selected, all_entries, loaders, channel, include_deps, flame_client, ..
+        } = request;
+        let use_all = selected.is_empty();
         let req_id = self.next_request_id();
         self.editor_page_state.resource_page.update_check_request =
             Some((req_id, folder.to_path_buf(), kind));
@@ -2157,7 +2233,7 @@ impl Launcher {
             kind,
             folder.to_path_buf(),
             targets,
-            all_entries.to_vec(),
+            all_entries,
             use_all,
             instance.version.clone(),
             loaders,
@@ -2230,6 +2306,10 @@ impl Launcher {
     }
 
     fn render_resource_modals(&mut self, ctx: &Context, instance: &Instance, parent_enabled: bool) {
+        if self.editor_page_state.resource_page.provider_prompt.is_some() {
+            self.render_provider_prompt(ctx, parent_enabled);
+            return;
+        }
         if let Some(mut pending) = self.editor_page_state.resource_page.confirm_dependencies.take() {
             let mut enable_lines = Vec::new();
             let mut disable_lines = Vec::new();
@@ -2403,16 +2483,13 @@ impl Launcher {
                 }
                 UpdateDialogAction::DisableUnavailableAndApply | UpdateDialogAction::DisableUnavailableOnly => {
                     if let Some(rep) = &upd_dlg.report {
-                        for (name, _, _) in &rep.failed_checks {
-                            if let Some(entry) = self
-                                .editor_page_state
-                                .resource_page
-                                .entries
-                                .iter()
-                                .find(|e| &e.name == name)
-                                .cloned()
+                        // Display names may be shared. Only disable the exact files reported missing.
+                        for path in &rep.unavailable_paths {
+                            if self.editor_page_state.resource_page.entries.iter()
+                                .any(|entry| entry.path == *path && entry.enabled)
+                                && let Err(error) = toggle_resource_enabled(path, false)
                             {
-                                let _ = toggle_resource_enabled(&entry.path, false);
+                                self.show_error(error);
                             }
                         }
                         self.invalidate_active_resource_folder();
@@ -2990,15 +3067,30 @@ fn resource_view_changed(state: &ResourcesPageState, previous_selected: usize) -
     };
     // Header clicks and search edits arrive after the current rows were prepared.
     cache.sort_col != state.sort_col || cache.search_text != state.search_text
-        || state.selected_count().max(1) != previous_selected.max(1)
+        || state.selected_count() != previous_selected
 }
 
-fn resource_counts(total: usize, enabled: usize, search_results: Option<usize>, selected: usize) -> String {
+fn resource_counts(kind: ResourceKind, total: usize, enabled: usize, search_results: Option<usize>, selected: usize) -> String {
+    if kind.is_mod_like() {
+        let counts = installed_counts(total, enabled);
+        return if selected == 0 {
+            counts
+        } else {
+            let count = super::super::localization::tr_plural("%n selected", selected as u64);
+            format!("{counts}, {count}")
+        };
+    }
     if selected > 1 {
         super::super::localization::tr_plural("%n items selected", selected as u64)
     } else if let Some(results) = search_results {
         super::super::localization::tr_plural("%n search results", results as u64)
-    } else if total == enabled {
+    } else {
+        installed_counts(total, enabled)
+    }
+}
+
+fn installed_counts(total: usize, enabled: usize) -> String {
+    if total == enabled {
         super::super::localization::tr_args("%1 installed and enabled", &[&super::super::localization::number(&total.to_string())])
     } else {
         super::super::localization::tr_args("%1 installed, %2 enabled", &[&super::super::localization::number(&total.to_string()), &super::super::localization::number(&enabled.to_string())])
@@ -3215,6 +3307,36 @@ mod tests {
     use crate::instances::resources::scan_resources;
 
     #[test]
+    fn mod_picker_starts_in_quick_access_and_pack_removal_warns_before_changes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = crate::instances::Store::new(temp.path().into())?;
+        let instance = store.create("Pack Test", "", "1.21.1", "default")?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        launcher.preferences.mods_folder = "Quick Access".into();
+        let start = launcher.quick_access_mods_dir()?;
+        assert_eq!(start.canonicalize()?, temp.path().join("Quick Access").canonicalize()?);
+        let path = start.join("audit.jar");
+        fs::write(&path, b"fixture")?;
+        let mods = instance.game_dir().join("mods");
+        fs::create_dir_all(&mods)?;
+        assert_eq!(add_resource_files(&mods, &[path])?, 1);
+        let packs = instance.game_dir().join("resourcepacks");
+        let dir = packs.join("AuditFolder");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("pack.mcmeta"), br#"{"pack":{"pack_format":1,"description":"test"}}"#)?;
+        let entries = scan_resources(&packs, ResourceKind::ResourcePacks)?;
+        launcher.handle_resource_action(&ctx, &instance, ResourceKind::ResourcePacks,
+            &packs, ResourceAction::Remove, &entries, &entries);
+        let modal = launcher.editor_page_state.resource_page.confirm_remove.as_ref().unwrap();
+        assert!(matches!(&modal.prompt_kind, RemovePromptKind::Simple(_, msg)
+            if msg.contains("AuditFolder") && msg.contains("permanently gone")));
+        assert!(dir.join("pack.mcmeta").is_file());
+        assert_eq!(fs::read(mods.join("audit.jar"))?, b"fixture");
+        Ok(())
+    }
+
+    #[test]
     fn mod_list_export_matches_qt_formats_preview_template_and_copy() -> Result<()> {
         use crate::ui::shell_tests::{collect_all_texts, find_label_recursive};
         let root = tempfile::tempdir()?;
@@ -3228,6 +3350,12 @@ mod tests {
         entry.name = "Audit Mod".into();
         entry.version = "1.0".into();
         entry.homepage = "https://example.org".into();
+        assert_eq!(entry.effective_homepage(), "https://example.org");
+        entry.meta = Some(crate::instances::resources::PwTomlMetadata {
+            provider: "modrinth".into(), project_id: "gvQqBUqZ".into(), ..Default::default()
+        });
+        assert_eq!(entry.effective_homepage(), "https://modrinth.com/mod/gvQqBUqZ");
+        entry.meta = None;
         entry.authors = vec!["Test Author".into()];
         let mut dlg = ExportModListModal::new("Mod List".into(), entries);
         assert!(!dlg.version && !dlg.authors && !dlg.url && !dlg.filename);
@@ -3385,6 +3513,13 @@ mod tests {
             launcher.editor_page_state.resource_page.selected_paths.insert(short_path.clone());
             let short_selected = render(&mut launcher, width, height);
 
+            let fabric = launcher.artwork.glyphs.get("fabricmc").unwrap().id();
+            assert!(launcher.editor_page_state.resource_page.entries.iter().all(|e| e.mod_loader == "Fabric"));
+            let meshes = ctx.tessellate(selected.shapes.clone(), selected.pixels_per_point);
+            assert!(meshes.iter().any(|m| matches!(&m.primitive,
+                egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == fabric)), "Missing Fabric icon at {width}px");
+            assert!(crate::ui::shell_tests::collect_all_texts(&selected).iter()
+                .any(|(label, _)| label.contains("1 selected")));
             let search_before = find_text(&unselected, "Search").0;
             let search_after = find_text(&selected, "Search").0;
             assert_eq!(search_before, search_after, "Search moved at {width}px");
@@ -3507,11 +3642,14 @@ mod tests {
 
     #[test]
     fn counts_prioritize_selection_then_filter_then_enabled_totals() {
-        assert_eq!(resource_counts(9, 6, Some(4), 2), "2 items selected");
-        assert_eq!(resource_counts(9, 6, Some(4), 1), "4 search results");
-        assert_eq!(resource_counts(9, 6, None, 0), "9 installed, 6 enabled");
-        assert_eq!(resource_counts(6, 6, None, 1), "6 installed and enabled");
-        assert_eq!(resource_counts(0, 0, None, 0), "0 installed and enabled");
+        let mods = ResourceKind::Mods;
+        let packs = ResourceKind::ResourcePacks;
+        assert_eq!(resource_counts(packs, 9, 6, Some(4), 2), "2 items selected");
+        assert_eq!(resource_counts(packs, 9, 6, Some(4), 1), "4 search results");
+        assert_eq!(resource_counts(mods, 9, 6, Some(0), 0), "9 installed, 6 enabled");
+        assert_eq!(resource_counts(mods, 6, 6, None, 1), "6 installed and enabled, 1 selected");
+        assert_eq!(resource_counts(mods, 9, 6, None, 2), "9 installed, 6 enabled, 2 selected");
+        assert_eq!(resource_counts(mods, 0, 0, None, 0), "0 installed and enabled");
     }
 
     #[test]
@@ -3559,6 +3697,42 @@ mod tests {
         assert!(state.view_cache.as_ref().unwrap().opposite_order.is_some());
         state.sync_view_cache(folder, kind, &[ResourceColumn::FileName]);
         assert!(state.view_cache.as_ref().unwrap().opposite_order.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reset_metadata_preserves_only_the_current_version_selection() -> Result<()> {
+        use crate::instances::resources::{PwTomlMetadata, write_pw_toml};
+        let root = tempfile::tempdir()?;
+        let store = crate::instances::Store::new(root.path().into())?;
+        let instance = store.create("Selection", "", "1.21.1", "grass")?;
+        let kind = ResourceKind::Mods;
+        let folder = kind.folder_for(&instance)?;
+        fs::create_dir_all(&folder)?;
+        let path = folder.join("sodium.jar");
+        fs::write(&path, b"original")?;
+        let sidecar = write_pw_toml(&folder, &PwTomlMetadata {
+            slug: "sodium".into(), name: "Sodium".into(), filename: "sodium.jar".into(),
+            provider: "modrinth".into(), project_id: "AANobbMI".into(), version_id: "v1".into(),
+            ..Default::default()
+        })?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        let entries = scan_resources(&folder, kind)?;
+        assert_eq!(entries.len(), 1);
+        launcher.handle_resource_action(&ctx, &instance, kind, &folder, ResourceAction::ResetMetadata, &entries, &entries);
+        assert!(!sidecar.exists());
+        assert_eq!(fs::read(&path)?, b"original");
+        let fresh = scan_resources(&folder, kind)?;
+        assert!(fresh[0].meta.is_none());
+        let state = &mut launcher.editor_page_state.resource_page;
+        let selected = state.retained_selection(&[&fresh[0]]).unwrap();
+        assert_eq!(selected.meta.as_ref().unwrap().project_id, "AANobbMI");
+        assert!(state.retained_selection(&[]).is_none());
+        assert!(state.retained_selection(&[&fresh[0]]).is_none());
+        state.reset_selection = Some(selected);
+        fs::write(&path, b"replacement")?;
+        assert!(state.retained_selection(&[&scan_resources(&folder, kind)?[0]]).is_none());
         Ok(())
     }
 

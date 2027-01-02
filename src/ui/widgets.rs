@@ -1,8 +1,14 @@
 use crate::ui::localization::tr;
 use super::*;
 
+/// Display native paths without a Windows verbatim prefix.
+pub(super) fn display_path(path: &std::path::Path) -> String {
+    crate::instances::components::strip_windows_verbatim(path.to_owned())
+        .to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/")
+}
+
 /// Shared by the global and per-instance Minecraft Tweaks pages.
-/// Checkbox changes save immediately; typing a path uses the editor debounce.
+/// Checkbox changes save immediately. Typing a path uses the editor debounce.
 pub(super) fn native_library_fields(
     ui: &mut Ui,
     glfw: (&mut bool, &mut String),
@@ -223,6 +229,7 @@ pub(super) struct VersionTableCell<'a> {
 
 #[derive(Default)]
 pub(super) struct VersionSelectOutcome {
+    pub(super) row_chosen: bool,
     pub(super) search_changed: bool,
     pub(super) retry_clicked: bool,
     pub(super) manual_enter: bool,
@@ -528,17 +535,6 @@ pub(super) fn group_box<R>(ui: &mut Ui, title: &str, add_contents: impl FnOnce(&
             add_contents(ui)
         })
         .inner
-}
-
-pub(super) fn check_tool_path(name: &str, configured: &str) -> String {
-    let trimmed = configured.trim();
-    if trimmed.is_empty() {
-        format!("{name} path is not configured.")
-    } else if Path::new(trimmed).exists() {
-        format!("{name} found at {trimmed}.")
-    } else {
-        format!("{name} was not found at {trimmed}.")
-    }
 }
 
 pub(super) fn is_dropped_archive(path: &Path) -> bool {

@@ -165,6 +165,12 @@ fn multiple_instance_roots_discover_external_links_and_restore_link_without_touc
     let linked = profiles.iter().find(|item| item.id == "ExternalLink").context("External link was not discovered")?;
     assert_eq!(linked.path, alias);
     assert_eq!(store.refresh_for_launch(linked)?.game_dir().canonicalize()?, external.game_dir().canonicalize()?);
+    let copied = store.copy_with_options(linked, "External Copy", linked_copy_options(
+        InstanceCopyMode::SymbolicLinks { recursive: true, separate_saves: true },
+    ))?;
+    assert!(!copied.path.join(PACK).is_symlink());
+    assert_eq!(copied.version, external.version);
+    assert_eq!(store.refresh_for_launch(&copied)?.version, external.version);
     // Updating an externally linked instance must stage beside its real directory and
     // leave the alias intact, including recovery after an interrupted swap.
     let (physical_store, physical) = store.for_instance_update(linked)?;
@@ -210,6 +216,12 @@ fn instance_hard_link_and_clone_preserve_independent_launcher_files_and_saves() 
     assert!(!copy.game_dir().join("screenshots").exists());
     assert_ne!(source.persisted_uuid(), copy.persisted_uuid());
     assert_eq!(read_config(&source.path)?.get("name").as_deref(), Some("Original"));
+    assert!(crate::system::filesystem::has_multiple_hard_links(&copy.path.join(PACK)));
+    assert!(!crate::system::filesystem::has_multiple_hard_links(&copy.path.join(CONFIG)));
+    store.set_component_version(&copy, "net.minecraft", "1.21.2", false)?;
+    assert!(!crate::system::filesystem::has_multiple_hard_links(&source.path.join(PACK)));
+    assert_eq!(store.refresh_for_launch(&source)?.version, "1.21.1");
+    assert_eq!(store.refresh_for_launch(&copy)?.version, "1.21.2");
     fs::write(copy.game_dir().join("mods/data"), b"shared")?;
     assert_eq!(fs::read(game.join("mods/data"))?, b"shared");
     fs::write(copy.game_dir().join("saves/data"), b"independent")?;
@@ -223,6 +235,26 @@ fn instance_hard_link_and_clone_preserve_independent_launcher_files_and_saves() 
     } else {
         eprintln!("Filesystem does not support native copy-on-write cloning");
     }
+    Ok(())
+}
+
+#[test]
+fn recursive_manifest_links_survive_another_copy_before_first_launch() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let capabilities = CopyCapabilities::detect(store.instances_dir());
+    if !capabilities.symbolic || capabilities.symbolic_permission_required {
+        return Ok(());
+    }
+    let source = store.create("Source", "", "1.21.1", "default")?;
+    if source.game_dir().exists() {
+        fs::remove_dir(source.game_dir())?;
+    }
+    let mode = InstanceCopyMode::SymbolicLinks { recursive: true, separate_saves: true };
+    let first = store.copy_with_options(&source, "First", linked_copy_options(mode))?;
+    let second = store.copy_with_options(&first, "Second", linked_copy_options(mode))?;
+    assert_eq!(second.path.join(PACK).canonicalize()?, source.path.join(PACK).canonicalize()?);
+    assert_eq!(store.refresh_for_launch(&second)?.version, "1.21.1");
     Ok(())
 }
 
@@ -258,10 +290,30 @@ fn instance_symbolic_copy_materializes_links_and_preserves_dependencies() -> Res
     ))?;
     assert!(!recursive.game_dir().join("mods").symlink_metadata()?.is_symlink());
     assert!(recursive.game_dir().join("mods/data").symlink_metadata()?.is_symlink());
+    assert!(!recursive.game_dir().join("saves/data").is_symlink());
+    assert!(recursive.path.join(PACK).is_symlink());
+    assert_eq!(recursive.path.join(PACK).canonicalize()?, first.path.join(PACK).canonicalize()?);
+    assert_eq!(recursive.version, "1.21.1");
+    assert!(!recursive.path.join(CONFIG).is_symlink());
     assert_eq!(store.linked_dependents(&first.id)?, vec!["File Links"]);
     assert_eq!(store.linked_dependents(&source.id)?.len(), 2);
     let independent = store.copy(&recursive, "Independent")?;
     assert!(!independent.game_dir().join("mods/data").symlink_metadata()?.is_symlink());
+    assert!(!independent.path.join(PACK).is_symlink());
+    assert_eq!(independent.version, "1.21.1");
+    store.set_component_version(&first, "net.minecraft", "1.21.2", false)?;
+    assert_eq!(store.list()?.into_iter().find(|i| i.id == recursive.id).unwrap().version, "1.21.2");
+    // Atomic edits of the linked copy replace its link, never the source file.
+    store.set_component_version(&recursive, "net.minecraft", "1.21.3", false)?;
+    assert!(!recursive.path.join(PACK).is_symlink());
+    assert_eq!(store.list()?.into_iter().find(|i| i.id == first.id).unwrap().version, "1.21.2");
+    let unrelated = store.create("Unrelated", "", "1.20.1", "default")?;
+    fs::remove_file(recursive.path.join(PACK))?;
+    linked_copy::create_symbolic_link(&unrelated.path.join(PACK), &recursive.path.join(PACK), false)?;
+    assert!(linked_copy::read_profile(&recursive.path.join(PACK)).is_err());
+    assert!(store.copy(&recursive, "Undeclared profile").is_err());
+    fs::remove_file(recursive.path.join(PACK))?;
+    fs::copy(first.path.join(PACK), recursive.path.join(PACK))?;
     assert_eq!(read_config(&independent.path)?.get("linkedInstances"), None);
     fs::write(independent.game_dir().join("mods/data"), b"independent")?;
     assert_eq!(fs::read(game.join("mods/data"))?, b"original");

@@ -73,6 +73,7 @@ pub(super) struct IconPicker {
     search: String,
     category: Category,
     scroll_to_selection: bool,
+    removed_selection: bool,
 }
 
 impl IconPicker {
@@ -90,7 +91,16 @@ impl IconPicker {
 
     pub(super) fn select(&mut self, key: String) {
         self.selected = key;
+        self.removed_selection = false;
         self.scroll_to_selection = true;
+    }
+
+    pub(super) fn selection_removed(&mut self) {
+        self.selected.clear();
+        // Qt leaves the button active until the next selectionChanged signal
+        // with a non-empty selection. Never reuse a deleted file as the target.
+        self.removed_selection = true;
+        self.scroll_to_selection = false;
     }
 
     fn visible_entries<'a>(&self, entries: &'a [IconEntry]) -> Vec<&'a IconEntry> {
@@ -265,6 +275,9 @@ impl IconPicker {
                 }
             });
 
+        if !self.selected.is_empty() {
+            self.removed_selection = false;
+        }
         let removable = entries
             .iter()
             .any(|entry| entry.key == self.selected && entry.removable);
@@ -305,8 +318,8 @@ impl IconPicker {
                 action = Some(IconPickerAction::Add);
             }
             if ui
-                .add_enabled(removable, egui::Button::new(tr("Remove Icon")))
-                .clicked()
+                .add_enabled(removable || self.removed_selection, egui::Button::new(tr("Remove Icon")))
+                .clicked() && removable
             {
                 action = Some(IconPickerAction::Remove);
             }
@@ -356,17 +369,13 @@ fn draw_cell(
 ) {
     let visuals = ui.visuals();
     let fill = if selected {
-        visuals.selection.bg_fill
+        if visuals.dark_mode { Color32::from_gray(76) } else { Color32::from_gray(220) }
     } else if hovered {
         visuals.widgets.hovered.bg_fill
     } else {
         Color32::TRANSPARENT
     };
-    let text = if selected {
-        visuals.selection.stroke.color
-    } else {
-        visuals.text_color()
-    };
+    let text = visuals.text_color();
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, 2.0, fill);
     if focused {
@@ -463,6 +472,44 @@ mod tests {
         assert_eq!(picker.selected(), "default");
         picker.select("Personal[Cat]".to_owned());
         assert_eq!(picker.selected(), "Personal[Cat]");
+    }
+
+    #[test]
+    fn removing_filtered_icon_keeps_button_active_without_a_second_deletion() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut picker = IconPicker::new("Parity Image".into());
+        picker.search = "Parity".into();
+        let render = |picker: &mut IconPicker, entries: &[IconEntry], events| {
+            let mut action = None;
+            let out = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(540.0, 460.0))),
+                events, ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    action = picker.show(ui, entries, 420.0, |_, _, _| {});
+                });
+            });
+            let enabled = out.platform_output.accesskit_update.as_ref().unwrap().nodes.iter()
+                .any(|(_, node)| node.label() == Some("Remove Icon") && !node.is_disabled());
+            (out, action, enabled)
+        };
+        let entries = [entry("grass", true), entry("Parity Image", false)];
+        assert!(render(&mut picker, &entries, vec![]).2);
+        picker.selection_removed();
+        let (out, _, enabled) = render(&mut picker, &entries[..1], vec![]);
+        assert!(enabled && picker.selected().is_empty());
+        let pos = crate::ui::shell_tests::find_label_recursive(&out, "Remove Icon").unwrap();
+        for pressed in [true, false] {
+            let (_, action, _) = render(&mut picker, &entries[..1], vec![
+                egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            assert!(action.is_none());
+        }
+        picker.select("grass".into());
+        assert!(!render(&mut picker, &entries[..1], vec![]).2);
     }
 
     #[test]

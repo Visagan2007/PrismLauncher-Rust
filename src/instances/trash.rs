@@ -222,8 +222,7 @@ impl Store {
         Ok(errors)
     }
 
-    pub(crate) fn restore_last_deleted(&self) -> Result<RestoredInstance> {
-        let _lock = self.lock()?;
+    fn deletion_history(&self) -> Result<Vec<(Deletion, PathBuf, PathBuf)>> {
         let mut history = Vec::new();
         for root in self.available_roots() {
             let trash = root.join(TRASH);
@@ -246,6 +245,16 @@ impl Store {
                 }
             }
         }
+        Ok(history)
+    }
+
+    pub(crate) fn has_instance_deletion(&self) -> bool {
+        self.deletion_history().is_ok_and(|records| !records.is_empty())
+    }
+
+    pub(crate) fn restore_last_deleted(&self) -> Result<RestoredInstance> {
+        let _lock = self.lock()?;
+        let mut history = self.deletion_history()?;
         history.sort_unstable_by_key(|(record, _, _)| std::cmp::Reverse(record.removed_at));
         for (deletion, slot, root) in history {
             let scoped = self.for_location(&root)?;

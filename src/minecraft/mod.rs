@@ -35,7 +35,7 @@ pub(crate) use custom_commands::LaunchCommands;
 #[cfg(test)]
 pub(crate) use launch::java_executable_with_path;
 pub(crate) use launch::{
-    DEFAULT_JAVA_EXECUTABLE, GameProcessState, LaunchChecks, download_instance_files_with_progress,
+    DEFAULT_JAVA_EXECUTABLE, GameProcessState, LaunchChecks, MissingJava, download_instance_files_with_progress,
     launch_with_progress, supports_world_join, validate_launch_profile,
 };
 pub use loaders::{loader_version_details, versions};

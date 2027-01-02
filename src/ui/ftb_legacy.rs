@@ -239,15 +239,6 @@ impl LegacyFtbBrowser {
         let panes = super::browser_ui::split_pane_layout(ui, false);
         let selected = &mut self.selected;
         let release = &mut self.release;
-        let show_empty = if self.active == LegacyFtbKind::Private {
-            self.saved_codes_loaded
-                && !self
-                    .private_requests
-                    .values()
-                    .any(|request| matches!(request, Request::Loading(_)))
-        } else {
-            matches!(self.catalog, Request::Ready(_))
-        };
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             super::browser_ui::single_pane_frame(
@@ -262,9 +253,6 @@ impl LegacyFtbBrowser {
                     {
                         ui.colored_label(ui.visuals().error_fg_color, error);
                         retry_catalog = ui.button(tr("Retry")).clicked();
-                    }
-                    if visible.is_empty() && show_empty {
-                        ui.label(tr("No modpacks found."));
                     }
                     super::browser_ui::show_project_rows(ui, visible.len(), |ui, rows| {
                         for row_idx in rows {
@@ -544,7 +532,7 @@ impl LegacyFtbBrowser {
                     question,
                 )
                 .with_buttons([MessageButton::yes(), MessageButton::no()])
-                .with_default("no");
+                .with_default("yes");
                 match show_embedded_message_modal_with_enabled(
                     ui.ctx(),
                     artwork,
@@ -581,8 +569,7 @@ impl LegacyFtbBrowser {
                         }
                         ui.heading(tr("Add FTB pack"));
                         ui.label(tr("Enter pack code:"));
-                        let response = ui.add(egui::TextEdit::singleline(code).password(true));
-                        let can_accept = !code.trim().is_empty();
+                        let response = ui.add(egui::TextEdit::singleline(code));
                         let enter = parent_enabled
                             && response.lost_focus()
                             && ui.input(|input| input.key_pressed(egui::Key::Enter));
@@ -591,9 +578,7 @@ impl LegacyFtbBrowser {
                         }
                         super::dialog_buttons(ui, |ui| {
                             (
-                                ui.add_enabled(can_accept, egui::Button::new(tr("OK")))
-                                    .clicked()
-                                    || (can_accept && enter),
+                                ui.button(tr("OK")).clicked() || enter,
                                 ui.button(tr("Cancel")).clicked(),
                             )
                         })
@@ -627,11 +612,10 @@ impl LegacyFtbBrowser {
         root: &Path,
         code: &str,
     ) -> Result<()> {
-        let mut codes = self
-            .private_requests
-            .keys()
-            .cloned()
-            .collect::<BTreeSet<_>>();
+        if code.is_empty() {
+            return Ok(());
+        }
+        let mut codes = self.private_requests.keys().cloned().collect::<BTreeSet<_>>();
         if codes.insert(code.to_owned()) {
             ftb_legacy::write_private_codes(root, &codes)?;
         }
@@ -653,15 +637,14 @@ impl LegacyFtbBrowser {
         codes.remove(code);
         ftb_legacy::write_private_codes(root, &codes)?;
         self.private_requests.remove(code);
-        self.private_packs
-            .retain(|pack| pack.private_code.as_deref() != Some(code));
-        if self
-            .selected
-            .as_ref()
-            .is_some_and(|pack| pack.private_code.as_deref() == Some(code))
+        if let Some(selected) = &self.selected
+            && selected.private_code.as_deref() == Some(code)
         {
+            self.private_packs.retain(|pack| !selected.matches(pack));
             self.selected = None;
             self.release = 0;
+        } else {
+            self.private_packs.retain(|pack| pack.private_code.as_deref() != Some(code));
         }
         Ok(())
     }
@@ -801,7 +784,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_pack_modal_defaults_to_no_and_yes_deletes_saved_code() -> Result<()> {
+    fn remove_pack_defaults_to_yes_and_keeps_sibling_rows() -> Result<()> {
         let root = tempfile::tempdir()?;
         ftb_legacy::write_private_codes(root.path(), &BTreeSet::from(["secret-code".into()]))?;
         let ctx = egui::Context::default();
@@ -817,7 +800,10 @@ mod tests {
             active: LegacyFtbKind::Private,
             saved_codes_loaded: true,
             selected: Some(SelectedPack::new(&pack)),
-            private_packs: vec![pack],
+            private_packs: vec![pack, LegacyFtbPack {
+                name: "Sibling".into(), directory: "Sibling".into(),
+                ..fixture_pack("secret-code")
+            }],
             ..LegacyFtbBrowser::default()
         };
         browser
@@ -879,33 +865,22 @@ mod tests {
         assert!(label_pos(&confirm, "Yes").is_some());
         assert!(label_pos(&confirm, "No").is_some());
 
-        // Default button is No: Enter dismisses modal without deleting saved code
         let _ = render(&mut browser, vec![key(egui::Key::Enter, true)]);
         let _ = render(&mut browser, vec![key(egui::Key::Enter, false)]);
-        let after_enter = render(&mut browser, vec![]);
-        assert!(label_pos(&after_enter, "Are you sure you want to remove pack Fixture pack?").is_none());
-        assert_eq!(
-            ftb_legacy::read_private_codes(root.path())?,
-            BTreeSet::from(["secret-code".into()])
-        );
-
-        // Clicking Remove Pack then Yes deletes saved code
-        let remove_pos = label_pos(&after_enter, "Remove Pack").expect("Missing Remove Pack button");
-        let _ = render(
-            &mut browser,
-            vec![egui::Event::PointerMoved(remove_pos), click(remove_pos, true)],
-        );
-        let _ = render(&mut browser, vec![click(remove_pos, false)]);
-        let _ = render(&mut browser, vec![]);
-        let confirm = render(&mut browser, vec![]);
-        let yes_pos = label_pos(&confirm, "Yes").expect("Missing Yes button");
-        let _ = render(
-            &mut browser,
-            vec![egui::Event::PointerMoved(yes_pos), click(yes_pos, true)],
-        );
-        let _ = render(&mut browser, vec![click(yes_pos, false)]);
         assert!(ftb_legacy::read_private_codes(root.path())?.is_empty());
-        assert!(browser.private_packs.is_empty());
+        assert_eq!(browser.private_packs.len(), 1);
+        assert_eq!(browser.private_packs[0].name, "Sibling");
+        assert!(browser.selected.is_none());
+        browser.private_dialog = Some(PrivateDialog::Add("modpacks".into()));
+        let _ = render(&mut browser, vec![]);
+        assert!(label_pos(&render(&mut browser, vec![]), "modpacks").is_some());
+        browser.private_dialog = Some(PrivateDialog::Add(String::new()));
+        let _ = render(&mut browser, vec![]);
+        let ok = label_pos(&render(&mut browser, vec![]), "OK").unwrap();
+        let _ = render(&mut browser, vec![egui::Event::PointerMoved(ok), click(ok, true)]);
+        let _ = render(&mut browser, vec![click(ok, false)]);
+        assert!(browser.private_dialog.is_none());
+        assert!(browser.private_requests.is_empty());
         Ok(())
     }
 

@@ -156,6 +156,11 @@ impl ServersPageState {
         self.selected_rows.clear();
         self.current_row = None;
         self.selection_anchor = None;
+        if let Some(&first) = rows.first()
+            && let Some(last) = self.file.servers.len().checked_sub(1)
+        {
+            self.select(first.min(last), egui::Modifiers::NONE);
+        }
         self.dirty_since = Some(Instant::now());
     }
 
@@ -827,12 +832,16 @@ mod tests {
         state.remove_selected(&[0, 2]);
         assert!(state.flush_pending());
         assert_eq!(load_servers_dat(&path)?.servers, vec![file.servers[1].clone(), file.servers[3].clone()]);
-        assert!(state.selected_rows.is_empty());
+        assert_eq!(state.single_selection(), Some(0));
         state.ping_request_id = 2;
         state.apply_ping_result("fixture", 1, 0, Some(10));
         assert!(state.pings.is_empty());
         state.apply_ping_result("fixture", 2, 0, Some(10));
         assert_eq!(state.pings.get(&0), Some(&PingState::Online(10)));
+        state.remove_selected(&[1]);
+        assert_eq!(state.single_selection(), Some(0));
+        state.remove_selected(&[0]);
+        assert!(state.selected_rows.is_empty());
         Ok(())
     }
 

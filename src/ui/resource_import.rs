@@ -1,11 +1,14 @@
-use crate::ui::localization::{tr, tr_args};
 use super::*;
 use crate::instances::resource_import::{self, FileSource, ImportKind, ResourceImport};
 use crate::instances::resources::ResourceKind;
+use crate::ui::localization::{tr, tr_args};
 
 pub(super) struct ResourceImportDraft {
     resource: Option<ResourceImport>,
     selected: Option<String>,
+    query: String,
+    compatible: Option<std::collections::HashSet<String>>,
+    show_all: bool,
 }
 
 pub(super) fn is_mod_drop(path: &Path) -> bool {
@@ -66,9 +69,41 @@ impl Launcher {
             .with_default("ok");
             self.open_message_box(spec, MessageContinuation::None);
         } else {
+            let compatible = resource
+                .metadata
+                .as_deref()
+                .filter(|metadata| !metadata.mc_versions.is_empty() || !metadata.loaders.is_empty())
+                .map(|metadata| {
+                    self.instances
+                        .iter()
+                        .filter(|instance| {
+                            if !metadata.mc_versions.is_empty()
+                                && !metadata.mc_versions.contains(&instance.version)
+                            {
+                                return false;
+                            }
+                            if metadata.loaders.is_empty() {
+                                return true;
+                            }
+                            let loaders =
+                                crate::instances::config_overrides::instance_default_loaders(
+                                    instance,
+                                );
+                            metadata.loaders.iter().any(|wanted| {
+                                loaders
+                                    .iter()
+                                    .any(|actual| actual.eq_ignore_ascii_case(wanted))
+                            })
+                        })
+                        .map(|instance| instance.id.clone())
+                        .collect()
+                });
             self.dialog = Some(Dialog::ImportResource(Box::new(ResourceImportDraft {
                 resource: Some(resource),
                 selected: None,
+                query: String::new(),
+                compatible,
+                show_all: false,
             })));
         }
     }
@@ -82,12 +117,33 @@ impl Launcher {
         let Some(resource) = form.resource.as_ref() else {
             return false;
         };
-        ui.label(tr_args("Choose the instance you would like to import this %1 to.", &[&tr(resource.kind.label())]));
+        ui.label(tr_args(
+            "Choose the instance you would like to import this %1 to.",
+            &[&tr(resource.kind.label())],
+        ));
         ui.label(tr_args("File: %1", &[&resource.filename.to_string_lossy()]));
+        super::browser_ui::search_input(
+            ui,
+            &mut form.query,
+            ui.available_width(),
+            "Search instances...",
+        );
+        if form.compatible.is_some() {
+            ui.checkbox(&mut form.show_all, tr("Show all instances"));
+        }
         ui.separator();
+        let query = form.query.trim().to_lowercase();
         let mut profiles: Vec<_> = self
             .instances
             .iter()
+            .filter(|instance| {
+                (form.show_all
+                    || form
+                        .compatible
+                        .as_ref()
+                        .is_none_or(|ids| ids.contains(&instance.id)))
+                    && (query.is_empty() || instance.name.to_lowercase().contains(&query))
+            })
             .map(|profile| {
                 let available = !self.is_instance_running(profile)
                     && !self.instance_downloads.contains(&profile.id);
@@ -95,29 +151,89 @@ impl Launcher {
             })
             .collect();
         profiles.sort_by_cached_key(|(profile, _)| (profile.name.to_lowercase(), &profile.id));
+        if !profiles
+            .iter()
+            .any(|(profile, available)| *available && form.selected.as_ref() == Some(&profile.id))
+        {
+            form.selected = profiles
+                .iter()
+                .find(|(_, available)| *available)
+                .map(|(profile, _)| profile.id.clone());
+        }
         let artwork = &mut self.artwork;
         let root = &self.store.root;
         let mut activated = None;
         egui::ScrollArea::vertical()
             .id_salt("resource-import-instances")
-            .max_height((body_height - 100.0).max(110.0))
+            .max_height(
+                (body_height
+                    - if form.compatible.is_some() {
+                        154.0
+                    } else {
+                        130.0
+                    })
+                .max(70.0),
+            )
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                for (profile, available) in profiles {
-                    ui.horizontal(|ui| {
-                        artwork.instance_icon(ui, root, &profile.icon, 40.0);
-                        let selected = form.selected.as_deref() == Some(profile.id.as_str());
-                        let response = ui.add_enabled(
-                            available,
-                            egui::Button::new(&profile.name).selected(selected),
-                        );
-                        if response.clicked() {
-                            form.selected = Some(profile.id.clone());
-                        }
-                        if response.double_clicked() {
-                            activated = Some(profile.id.clone());
-                        }
-                        if !profile.group.is_empty() {
-                            ui.weak(&profile.group);
+                let width = ui.available_width();
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let columns = ((width + 5.0) / 116.0).floor().max(1.0) as usize;
+                let tile_w = ((width + 5.0) / columns as f32 - 5.0).max(58.0);
+                for row in profiles.chunks(columns) {
+                    ui.horizontal_top(|ui| {
+                        for &(profile, available) in row {
+                            let selected = form.selected.as_ref() == Some(&profile.id);
+                            let response = ui
+                                .allocate_ui_with_layout(
+                                    vec2(tile_w, 76.0),
+                                    Layout::top_down(Align::Center),
+                                    |ui| {
+                                        ui.set_width(tile_w);
+                                        if !available {
+                                            ui.disable();
+                                        }
+                                        let bg = ui.painter().add(egui::Shape::Noop);
+                                        ui.add_space(3.0);
+                                        artwork.instance_icon(ui, root, &profile.icon, 48.0);
+                                        ui.add(
+                                            egui::Label::new(&profile.name)
+                                                .wrap()
+                                                .selectable(false),
+                                        );
+                                        let tile = ui.min_rect();
+                                        let response = ui.interact(
+                                            tile,
+                                            ui.id().with(&profile.id),
+                                            Sense::click(),
+                                        );
+                                        if selected || response.hovered() {
+                                            let fill = if selected {
+                                                ui.visuals().selection.bg_fill
+                                            } else {
+                                                ui.visuals().widgets.hovered.bg_fill
+                                            };
+                                            ui.painter()
+                                                .set(bg, egui::Shape::rect_filled(tile, 3.0, fill));
+                                        }
+                                        response.widget_info(|| {
+                                            egui::WidgetInfo::selected(
+                                                egui::WidgetType::SelectableLabel,
+                                                available,
+                                                selected,
+                                                &profile.name,
+                                            )
+                                        });
+                                        response
+                                    },
+                                )
+                                .inner;
+                            if response.clicked() {
+                                form.selected = Some(profile.id.clone());
+                            }
+                            if response.double_clicked() {
+                                activated = Some(profile.id.clone());
+                            }
                         }
                     });
                 }
@@ -194,4 +310,69 @@ impl Launcher {
             Err(error) => self.show_error(error),
         }
     }
+}
+
+#[test]
+fn resource_chooser_filters_versions_loaders_and_keeps_only_visible_selections() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path().to_owned())?;
+    let fabric = store.create_with_loader(
+        "Fabric",
+        "",
+        "1.21.1",
+        "default",
+        Some(("net.fabricmc.fabric-loader", "0.16.0")),
+        None,
+    )?;
+    store.create("Vanilla", "", "1.21.1", "default")?;
+    store.create_with_loader(
+        "Earlier",
+        "",
+        "1.20.1",
+        "default",
+        Some(("net.fabricmc.fabric-loader", "0.16.0")),
+        None,
+    )?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.open_resource_import(ResourceImport {
+        kind: ImportKind::Resource(ResourceKind::Mods),
+        filename: "fixture.jar".into(),
+        source: FileSource::Local(dir.path().join("fixture.jar")),
+        metadata: Some(Box::new(crate::instances::resources::PwTomlMetadata {
+            loaders: vec!["fabric".into()],
+            mc_versions: vec!["1.21.1".into()],
+            ..Default::default()
+        })),
+    });
+    let Some(Dialog::ImportResource(mut draft)) = launcher.dialog.take() else {
+        unreachable!()
+    };
+    let mut frame = |draft: &mut ResourceImportDraft| {
+        let output = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(535.0);
+                launcher.render_resource_import(ui, draft, 340.0);
+            });
+        });
+        super::shell_tests::collect_all_texts(&output)
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect::<Vec<_>>()
+    };
+    let labels = frame(&mut draft);
+    for label in ["Search instances...", "Show all instances", "Fabric"] {
+        assert!(labels.iter().any(|s| s == label), "{label}");
+    }
+    assert!(!labels.iter().any(|s| s == "Vanilla" || s == "Earlier"));
+    assert_eq!(draft.selected.as_ref(), Some(&fabric.id));
+    draft.show_all = true;
+    draft.query = "VAN".into();
+    let labels = frame(&mut draft);
+    assert!(labels.iter().any(|s| s == "Vanilla"));
+    assert!(!labels.iter().any(|s| s == "Fabric"));
+    draft.show_all = false;
+    frame(&mut draft);
+    assert!(draft.selected.is_none());
+    Ok(())
 }

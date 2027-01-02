@@ -574,8 +574,9 @@ pub(crate) fn fetch_share_code(code: &str) -> Result<AtlShareCode> {
 fn fetch_share_at(client: &Client, api: &Url, code: &str) -> Result<AtlShareCode> {
     let code = code.trim();
     ensure!(
-        code.len() == 8 && code.bytes().all(|byte| byte.is_ascii_alphanumeric()),
-        "Enter an eight-character ATLauncher share code"
+        !code.is_empty()
+            && code.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
+        "Invalid ATLauncher share code"
     );
     let url = api.join(&format!("share-codes/{code}"))?;
     cached_response(
@@ -774,7 +775,7 @@ mod tests {
                 )
                 .is_err()
         );
-        let error = fetch_share_at(&client, &base, "Fixture2").unwrap_err();
+        let error = fetch_share_at(&client, &base, "invalid-audit-code").unwrap_err();
         assert!(error.to_string().contains("403"));
         assert!(!error.to_string().contains("private response"));
         let rate_limited = fetch_share_at(&client, &base, "Fixture3").unwrap_err();
@@ -784,6 +785,7 @@ mod tests {
         let observed = requests.join().unwrap();
         assert_eq!(observed[0], "GET /v1/packs/full/public HTTP/1.1");
         assert_eq!(observed[1], "GET /v1/share-codes/Fixture1 HTTP/1.1");
+        assert_eq!(observed[2], "GET /v1/share-codes/invalid-audit-code HTTP/1.1");
         assert_eq!(observed.len(), 4);
         Ok(())
     }

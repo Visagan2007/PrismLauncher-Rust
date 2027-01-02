@@ -223,6 +223,7 @@ pub(crate) fn choose_version_cancellable(allow_prereleases: bool, cancelled: &At
 fn check_mode(
     allow_prereleases: bool, skipped_tags: &[String], cancelled: &AtomicBool, selection_mode: bool,
 ) -> Result<Option<AvailableUpdate>> {
+    ensure!(!cancelled.load(Ordering::Relaxed), "Update check cancelled");
     check_endpoint(endpoints::updater_releases_api()?, allow_prereleases, skipped_tags, cancelled, selection_mode)
 }
 
@@ -366,7 +367,7 @@ fn make_update(release: Release, version: LauncherVersion, os: &str, arch: &str,
         .flatten();
     Ok(AvailableUpdate {
         name: release.name.filter(|name| !name.is_empty()).unwrap_or_else(|| release.tag_name.clone()),
-        timestamp: release.created_at.or(release.published_at).unwrap_or_default(),
+        timestamp: release.published_at.or(release.created_at).unwrap_or_default(),
         tag: release.tag_name,
         version,
         body: release.body.unwrap_or_default(),

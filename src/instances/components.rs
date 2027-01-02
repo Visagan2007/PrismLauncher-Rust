@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Instance, PACK, Store, is_file, is_instance_id, read_config, read_optional, write_atomic};
+use super::{Instance, PACK, Store, is_file, is_instance_id, read_config, write_atomic};
 use crate::services::meta::MetaClient;
 mod dependencies;
 pub(crate) use dependencies::resolve_instance_dependencies;
@@ -146,7 +146,7 @@ pub(crate) fn is_local_agent_uid(uid: &str) -> bool {
 
 fn read_pack_json(instance_dir: &Path) -> Result<Value> {
     let path = instance_dir.join(PACK);
-    let raw = read_optional(&path)?.context("Instance component profile (mmc-pack.json) is missing")?;
+    let raw = super::linked_copy::read_profile(&path)?.context("Instance component profile (mmc-pack.json) is missing")?;
     let pack: Value = serde_json::from_str(&raw).context("Read mmc-pack.json")?;
     ensure!(
         pack["components"].is_array(),
@@ -716,8 +716,11 @@ pub(crate) fn apply_component_patch(
                 let filename = lib["MMC-filename"]
                     .as_str()
                     .or_else(|| lib["filename"].as_str());
-                let in_agents_dir = is_local_agent_uid(uid)
-                    || filename.is_some_and(|name| is_instance_id(name) && is_file(&agents_dir.join(name)));
+                // Pre-parity Rust profiles stored their local agents under agents/.
+                let in_agents_dir = filename.is_some_and(|name| {
+                    is_instance_id(name) && is_file(&agents_dir.join(name))
+                        && !is_file(&instance.path.join("libraries").join(name))
+                });
                 let local_root = if in_agents_dir {
                     if let Some(filename) = filename {
                         library["MMC-filename"] = filename.into();
@@ -866,7 +869,15 @@ impl Store {
         if is_instance_id(&uid) {
             let patch_path = dir.join("patches").join(format!("{uid}.json"));
             if let Some(patch) = read_patch_value(&patch_path) {
+                if uid == super::jarmods::CUSTOM_JAR && patch["mainJar"]["name"] == "custom:customjar:1"
+                    && super::is_directory(&dir.join("libraries"))
+                {
+                    let _ = fs::remove_file(dir.join("libraries").join(super::jarmods::CUSTOM_FILENAME));
+                }
                 for group in ["jarMods", "mainJar"] {
+                    if group == "mainJar" && uid == super::jarmods::CUSTOM_JAR {
+                        continue;
+                    }
                     if let Some(val) = patch.get(group) {
                         let items: Vec<&Value> = match val {
                             Value::Array(arr) => arr.iter().collect(),
@@ -891,7 +902,15 @@ impl Store {
                                 .or_else(|| lib["filename"].as_str())
                                 && is_instance_id(fname)
                             {
-                                let _ = fs::remove_file(dir.join("agents").join(fname));
+                                let library = dir.join("libraries").join(fname);
+                                if let Some(id) = uid.strip_prefix(AGENT_PREFIX)
+                                    && fname == format!("{id}.jar")
+                                    && super::is_directory(&dir.join("libraries")) && is_file(&library)
+                                {
+                                    let _ = fs::remove_file(library);
+                                } else if super::is_directory(&dir.join("agents")) {
+                                    let _ = fs::remove_file(dir.join("agents").join(fname));
+                                }
                             }
                         }
                     }
@@ -1078,7 +1097,7 @@ impl Store {
             "formatVersion": 1,
             "name": display_name,
             "uid": uid,
-            "version": "1.0.0",
+            "version": "1",
         });
         write_atomic(
             &patches_dir.join(format!("{uid}.json")),
@@ -1087,7 +1106,7 @@ impl Store {
         components.push(json!({
             "uid": uid,
             "cachedName": display_name,
-            "cachedVersion": "1.0.0",
+            "cachedVersion": "1",
         }));
         write_pack_json(&dir, &pack)
     }
@@ -1197,10 +1216,11 @@ impl Store {
         let dir = self.checked_instance(instance)?;
         let mut pack = read_pack_json(&dir)?;
         let components = pack["components"].as_array_mut().context("Missing components")?;
-        let agents_dir = dir.join("agents");
+        let agents_dir = dir.join("libraries");
         let patches_dir = dir.join("patches");
         fs::create_dir_all(&agents_dir)?;
         fs::create_dir_all(&patches_dir)?;
+        ensure!(super::is_directory(&agents_dir) && super::is_directory(&patches_dir), "Invalid agent directory");
 
         let mut added = 0usize;
         for source in files {
@@ -1495,8 +1515,21 @@ mod component_tests {
         assert_eq!(store.add_java_agents(&instance, &[agent_jar])?, 1);
         let args = resolve_local_patches(&instance)?.1.agents;
         assert_eq!(args.len(), 1);
-        assert_eq!(args[0].local_root, instance.path.join("agents"));
-        assert!(args[0].local_root.join(args[0].library["MMC-filename"].as_str().unwrap()).is_file());
+        let libraries = instance.path.join("libraries");
+        assert_eq!(args[0].local_root, libraries);
+        let name = args[0].library["MMC-filename"].as_str().unwrap();
+        let installed = libraries.join(name);
+        assert_eq!(fs::read(&installed)?, b"PK\x03\x04agent");
+        let legacy = instance.path.join("agents");
+        fs::create_dir_all(&legacy)?;
+        fs::rename(&installed, legacy.join(name))?;
+        assert_eq!(resolve_local_patches(&instance)?.1.agents[0].local_root, legacy);
+        fs::rename(legacy.join(name), &installed)?;
+        let components = load_instance_components(&instance)?;
+        let idx = components.iter().position(|c| is_local_agent_uid(&c.uid)).unwrap();
+        store.remove_component(&instance, idx)?;
+        assert!(!installed.exists());
+        assert!(resolve_local_patches(&instance)?.1.agents.is_empty());
         Ok(())
     }
 

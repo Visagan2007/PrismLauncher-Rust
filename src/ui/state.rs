@@ -433,17 +433,9 @@ impl LogSink {
         }
     }
     /// Returns whether the UI needs to be woken for this batch of game output.
-    pub(super) fn push(&self, line: String) -> bool {
-        self.push_line(line, false)
-    }
-
-    pub(super) fn push_launcher_line(&self, line: String) {
-        self.push_line(line, true);
-    }
-
-    fn push_line(&self, mut line: String, launcher_line: bool) -> bool {
+    pub(super) fn push(&self, mut line: String) -> bool {
         let mut state = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.paused && !launcher_line {
+        if state.paused {
             return false;
         }
         let (max_lines, stop) = state.limits.unwrap_or((MAX_LOG_LINES, false));
@@ -655,6 +647,7 @@ pub(super) enum Event {
     LoaderVersions(u64, Result<Vec<minecraft::LoaderVersionInfo>>),
     ComponentVersions(u64, Result<Vec<ComponentVersionEntry>>),
     DownloadAllFinished(String, Result<()>),
+    CreationDownloadFinished(String, Result<()>),
     VersionDepsResolved {
         id: u64,
         explicit_reload: bool,

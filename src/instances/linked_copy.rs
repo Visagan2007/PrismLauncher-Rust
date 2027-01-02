@@ -65,6 +65,7 @@ pub(super) struct CopyPolicy {
     pub mode: InstanceCopyMode,
     pub game: PathBuf,
     source_id: String,
+    profile_origin: Option<String>,
     // Only declared, existing instances may supply resolved link targets.
     origins: Vec<(String, PathBuf)>,
     source_game: Option<PathBuf>,
@@ -80,8 +81,27 @@ impl CopyPolicy {
         } else {
             None
         };
+        // Only link a component profile when the copy and its source will be
+        // siblings. An external directory alias must receive an ordinary file.
+        let profile_origin = if matches!(mode, InstanceCopyMode::SymbolicLinks { recursive: true, .. })
+            && is_directory(&instance.path)
+        {
+            let profile = instance.path.join(super::PACK);
+            if profile.is_symlink() {
+                // A linked source can have no game directory yet, so it may
+                // be absent from the list of permitted game-file origins.
+                let target = checked_pack_target(&profile)?;
+                Some(target.parent().and_then(Path::file_name).and_then(|s| s.to_str())
+                    .context("Missing linked profile owner")?.to_owned())
+            } else {
+                Some(instance.id.clone())
+            }
+        } else {
+            None
+        };
         Ok(Self {
             mode,
+            profile_origin,
             game: relative,
             source_id: instance.id.clone(),
             origins,
@@ -90,6 +110,9 @@ impl CopyPolicy {
     }
 
     pub(super) fn resolve(&self, path: &Path, relative: &Path) -> Result<PathBuf> {
+        if relative == Path::new(super::PACK) {
+            return checked_pack_target(path);
+        }
         let canonical = path.canonicalize()?;
         ensure!(
             relative.starts_with(&self.game)
@@ -108,6 +131,11 @@ impl CopyPolicy {
     }
 
     pub(super) fn entry_mode(&self, relative: &Path) -> InstanceCopyMode {
+        if relative == Path::new(super::PACK)
+            && (self.profile_origin.is_some() || matches!(self.mode, InstanceCopyMode::HardLinks { .. }))
+        {
+            return self.mode;
+        }
         let Ok(game_relative) = relative.strip_prefix(&self.game) else {
             return if self.mode == InstanceCopyMode::Clone {
                 self.mode
@@ -153,10 +181,17 @@ impl CopyPolicy {
             return Ok(());
         }
         let mut ids = vec![self.source_id.clone()];
+        if destination.join(super::PACK).is_symlink() {
+            ids.extend(self.profile_origin.iter().cloned());
+        }
         ids.extend(self.origins.iter().map(|(id, _)| id.clone()));
         ids.sort();
         ids.dedup();
         config.set("linkedInstances", &serde_json::to_string(&ids)?);
+        // A profile-only copy has no game files or game folder to allowlist.
+        if self.source_game.is_none() && self.origins.is_empty() {
+            return Ok(());
+        }
         let allowlist = destination.join(&self.game).join("allowed_symlinks.txt");
         let mut paths = ini::read_optional(&allowlist)?.unwrap_or_default();
         for root in self
@@ -178,6 +213,38 @@ impl CopyPolicy {
             }
         }
         ini::write_atomic(&allowlist, paths.as_bytes())
+    }
+}
+
+// Only the component manifest of a declared sibling instance can serve
+// as a profile link. Keep the ordinary INI and patch readers link-free.
+fn checked_pack_target(path: &Path) -> Result<PathBuf> {
+    let directory = path.parent().context("Missing instance directory")?;
+    let root = directory.parent().context("Missing instance root")?.canonicalize()?;
+    let target = path.canonicalize()?;
+    let source = target.parent().context("Missing source directory")?;
+    let id = source.file_name().and_then(|s| s.to_str()).context("Invalid linked profile name")?;
+    ensure!(
+        target.file_name().is_some_and(|name| name == super::PACK)
+            && source.parent() == Some(root.as_path())
+            && source != directory.canonicalize()?
+            && super::is_instance_id(id)
+            && super::is_file(&source.join(super::CONFIG))
+            && super::is_file(&target)
+            && linked_ids(&ini::read_config(directory)?)?.iter().any(|linked| linked == id),
+        "Invalid linked instance component profile at {}", path.display()
+    );
+    Ok(target)
+}
+
+pub(super) fn read_profile_stamp(path: &Path) -> Option<fs::Metadata> {
+    fs::symlink_metadata(checked_pack_target(path).ok()?).ok()
+}
+
+pub(super) fn read_profile(path: &Path) -> Result<Option<String>> {
+    match ini::read_optional(path) {
+        Err(_) if path.is_symlink() => ini::read_optional(&checked_pack_target(path)?),
+        result => result,
     }
 }
 

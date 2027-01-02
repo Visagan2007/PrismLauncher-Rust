@@ -457,6 +457,7 @@ pub(super) fn copy_with_policy(
             p.set_details(format!("{done_files} out of {total_files} complete"));
         }
     };
+    let mut linked_profile = false;
     for entry in entries {
         check_cancelled()?;
         match entry {
@@ -471,6 +472,17 @@ pub(super) fn copy_with_policy(
             CopyEntry::File { source: src_path, relative, mode } => {
                 let dst_path = destination.join(&relative);
                 match mode {
+                    InstanceCopyMode::SymbolicLinks { .. } if relative == Path::new(PACK) => {
+                        // Never send a profile link to the elevated game-file helper.
+                        // Without normal symlink privileges keep an independent manifest.
+                        match super::linked_copy::create_symbolic_link(&src_path, &dst_path, false) {
+                            Ok(()) => linked_profile = true,
+                            Err(err) if cfg!(windows) && matches!(err.raw_os_error(), Some(5 | 1314)) => {
+                                fs::copy(&src_path, &dst_path)?;
+                            }
+                            Err(err) => return Err(err).context("Link instance component profile"),
+                        }
+                    }
                     InstanceCopyMode::SymbolicLinks { .. } => {
                         links.push(SymbolicLink { source: src_path, relative, directory: false });
                         continue;
@@ -508,7 +520,7 @@ pub(super) fn copy_with_policy(
     }
     create_symbolic_links(destination, &links, &check_cancelled, advanced)?;
     check_cancelled()?;
-    Ok(!links.is_empty())
+    Ok(linked_profile || !links.is_empty())
 }
 
 pub(crate) fn plain_copy_entry(metadata: &fs::Metadata) -> bool {

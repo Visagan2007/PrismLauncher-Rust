@@ -70,6 +70,11 @@ pub(crate) struct FtbAppScan {
 }
 
 impl FtbAppPack {
+    #[cfg(test)]
+    pub(crate) fn fixture(path: PathBuf) -> Result<Self> {
+        Self::read(path)
+    }
+
     fn read(path: PathBuf) -> Result<Self> {
         let metadata: InstanceMetadata =
             read_json(&path.join("instance.json")).context("Read FTB App instance metadata")?;

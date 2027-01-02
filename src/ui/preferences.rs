@@ -331,7 +331,7 @@ pub(super) fn evaluate_setup_wizard(
             && !prefs.autodownload_java && !prefs.autodetect_java && !prefs.asked_about_automatic_java,
         paste: !prefs.legacy_pastebin_url.trim().is_empty(),
         appearance: first_run || !appearance_is_valid,
-        account: first_run && !has_accounts,
+        account: !has_accounts,
     }
 }
 
@@ -520,8 +520,6 @@ pub(super) struct Preferences {
     pub(super) window_width: u32,
     #[serde(alias = "MinecraftWinHeight", alias = "MCWindowHeight")]
     pub(super) window_height: u32,
-    #[serde(default)]
-    pub(super) default_window_size_applied: bool,
     pub(super) hide_launcher_on_launch: bool,
     pub(super) quit_launcher_on_close: bool,
     pub(super) show_console_on_launch: bool,
@@ -611,10 +609,7 @@ pub(super) struct Preferences {
 
 impl Default for Preferences {
     fn default() -> Self {
-        let ((window_width, window_height), default_window_size_applied) =
-            crate::system::display::default_window_size_for_display(
-                crate::system::display::primary_display_resolution(),
-            );
+        let (window_width, window_height) = crate::system::display::default_window_size();
         Self {
             setup_completed: false,
             last_hostname: String::new(),
@@ -622,7 +617,7 @@ impl Default for Preferences {
             java: String::new(),
             min_mb: Some(512),
             max_mb: Some(default_max_jvm_mem(total_memory_mib())),
-            jvm_args: "-XX:+UnlockExperimentalVMOptions -XX:+UseG1GC -XX:G1NewSizePercent=20 -XX:G1ReservePercent=20 -XX:MaxGCPauseMillis=50 -XX:G1HeapRegionSize=32M".into(),
+            jvm_args: String::new(),
             active_account: String::new(),
             account_order: Vec::new(),
             theme: Theme::System,
@@ -688,7 +683,6 @@ impl Default for Preferences {
             start_maximized: false,
             window_width,
             window_height,
-            default_window_size_applied,
             hide_launcher_on_launch: true,
             quit_launcher_on_close: false,
             show_console_on_launch: false,
@@ -1044,29 +1038,6 @@ impl Preferences {
         GameWindow { width: self.window_width, height: self.window_height, maximized: self.start_maximized }
     }
 
-    pub(super) fn apply_default_window_size(&mut self, display_size: Option<(u32, u32)>) -> bool {
-        if self.default_window_size_applied {
-            return false;
-        }
-        if (self.window_width, self.window_height)
-            != (
-                crate::system::display::FALLBACK_WINDOW_WIDTH,
-                crate::system::display::FALLBACK_WINDOW_HEIGHT,
-            )
-        {
-            self.default_window_size_applied = true;
-            return true;
-        }
-        let ((width, height), resolved) =
-            crate::system::display::default_window_size_for_display(display_size);
-        if !resolved {
-            return false;
-        }
-        self.window_width = width;
-        self.window_height = height;
-        self.default_window_size_applied = true;
-        true
-    }
 }
 
 
@@ -1136,15 +1107,17 @@ mod tests {
             last_hostname: host.into(),
             ..fresh
         };
-        assert!(!evaluate(&prefs, true, false).any());
+        assert!(prefs.jvm_args.is_empty());
+        assert_eq!(evaluate(&prefs,true,false), SetupWizardTrigger { account:true, ..Default::default() });
+        assert!(!evaluate(&prefs,true,true).any());
         prefs.autodownload_java = false;
         prefs.java = "/missing/java".into();
-        assert_eq!(evaluate(&prefs, true, false), SetupWizardTrigger { java: true, ..Default::default() });
+        assert_eq!(evaluate(&prefs, true, false), SetupWizardTrigger { java: true, account: true, ..Default::default() });
         prefs.setup_accepted_missing_java = Some(prefs.java.clone());
-        assert!(!evaluate(&prefs, true, false).any());
+        assert_eq!(evaluate(&prefs, true, false), SetupWizardTrigger { account: true, ..Default::default() });
         assert!(evaluate_setup_wizard(&prefs, "OTHER-PC", true, false, true, |_| true).java);
         prefs.skip_java_wizard = true;
-        assert!(!evaluate_setup_wizard(&prefs, "OTHER-PC", false, false, true, |_| false).any());
+        assert!(!evaluate_setup_wizard(&prefs, "OTHER-PC", false, true, true, |_| false).any());
 
         prefs.theme_name = String::new();
         prefs.icon_theme = "unknown_pack".into();
@@ -1248,46 +1221,20 @@ mod tests {
     }
 
     #[test]
-    fn migrates_legacy_default_window_size_once_while_preserving_custom_choices() {
-        let legacy_default: Preferences = serde_json::from_str(
-            r#"{"window_width":854,"window_height":480}"#,
-        )
-        .expect("deserialize legacy default prefs");
-        assert!(!legacy_default.default_window_size_applied);
-
-        let mut migrated = legacy_default.clone();
-        assert!(migrated.apply_default_window_size(Some((2560, 1600))));
-        assert_eq!((migrated.window_width, migrated.window_height), (1920, 1200));
-        assert!(migrated.default_window_size_applied);
-
-        // Migration runs only once even if display changes later.
-        assert!(!migrated.apply_default_window_size(Some((1920, 1080))));
-        assert_eq!((migrated.window_width, migrated.window_height), (1920, 1200));
-
-        // Pre-existing custom size (e.g. 1280x720) without the flag stays untouched.
-        let mut custom: Preferences = serde_json::from_str(
-            r#"{"window_width":1280,"window_height":720}"#,
-        )
-        .expect("deserialize legacy custom prefs");
-        assert!(custom.apply_default_window_size(Some((2560, 1600))));
-        assert_eq!((custom.window_width, custom.window_height), (1280, 720));
-        assert!(custom.default_window_size_applied);
-
-        // Explicit user choice of 854x480 after flag is set stays 854x480.
-        let mut explicit_854: Preferences = serde_json::from_str(
-            r#"{"window_width":854,"window_height":480,"default_window_size_applied":true}"#,
-        )
-        .expect("deserialize explicit 854x480 prefs");
-        assert!(!explicit_854.apply_default_window_size(Some((2560, 1600))));
-        assert_eq!((explicit_854.window_width, explicit_854.window_height), (854, 480));
-
-        // Headless/unknown display leaves flag unset so a later UI frame can resolve it.
-        let mut deferred = legacy_default;
-        assert!(!deferred.apply_default_window_size(None));
-        assert!(!deferred.default_window_size_applied);
-        assert!(deferred.apply_default_window_size(Some((2560, 1600))));
-        assert_eq!((deferred.window_width, deferred.window_height), (1920, 1200));
-        assert!(deferred.default_window_size_applied);
+    fn game_window_defaults_preserve_saved_sizes_and_maximized_edits() -> Result<()> {
+        let prefs = Preferences::default();
+        assert_eq!((prefs.window_width, prefs.window_height), (854, 480));
+        let mut prefs: Preferences = serde_json::from_str(
+            r#"{"window_width":1920,"window_height":1200,"default_window_size_applied":true}"#,
+        )?;
+        assert_eq!((prefs.window_width, prefs.window_height), (1920, 1200));
+        prefs.start_maximized = true;
+        prefs.window_width = 855;
+        prefs.window_height = 481;
+        let restored: Preferences = serde_json::from_slice(&serde_json::to_vec(&prefs)?)?;
+        assert_eq!((restored.window_width, restored.window_height), (855, 481));
+        assert!(restored.start_maximized);
+        Ok(())
     }
 
     #[test]

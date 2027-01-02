@@ -93,6 +93,8 @@ pub(super) struct SkinManageState {
     pub(super) pending_cape_id: String,
     pending_sync_gallery_name: Option<String>,
     pub(super) selected_key: Option<String>,
+    // A default gallery preview must never trigger an implicit upload on OK.
+    preview_only: bool,
     pub(super) active_skin_key: Option<String>,
     pub(super) capes: Vec<CapeOption>,
     pub(super) preview_elytra: bool,
@@ -166,7 +168,7 @@ impl SkinManageState {
                     Some(VIRTUAL_ACTIVE_SKIN_KEY.to_owned()),
                 )
             } else {
-                (None, None)
+                (list.skins.first().map(|s| s.name()), None)
             }
         } else {
             (list.skins.first().map(|s| s.name()), None)
@@ -196,6 +198,7 @@ impl SkinManageState {
             initial_cape_id: initial_cape_id.clone(),
             pending_cape_id: initial_cape_id,
             pending_sync_gallery_name: None,
+            preview_only: account_is_msa && active_skin_key.is_none(),
             selected_key,
             active_skin_key,
             capes,
@@ -236,7 +239,7 @@ impl SkinManageState {
                     .install_skin_bytes(&bytes, &stem, SkinArmModel::Classic, &url, "")
                 {
                     Ok(name) => {
-                        self.select_skin(name);
+                        self.preview_import_if_empty(name);
                         self.url_input.clear();
                         None
                     }
@@ -305,7 +308,15 @@ impl SkinManageState {
         }
     }
 
+    fn preview_import_if_empty(&mut self, name: String) {
+        if self.selected_key.is_none() {
+            self.select_skin(name);
+            self.preview_only = self.account_is_msa;
+        }
+    }
+
     pub(super) fn select_skin(&mut self, name: String) {
+        self.preview_only = false;
         self.selected_key = Some(name);
         self.scroll_to_selection = true;
         self.skin_rev = self.skin_rev.wrapping_add(1);
@@ -339,7 +350,9 @@ impl SkinManageState {
             self.skin_edits.insert(new_name.clone(), edit);
         }
         self.thumb_textures.remove(original_name);
+        let preview_only = self.preview_only;
         self.select_skin(new_name);
+        self.preview_only = preview_only;
         Ok(changed)
     }
 
@@ -351,6 +364,7 @@ impl SkinManageState {
     fn edit_skin_model(&mut self, key: &str, model: SkinArmModel) {
         if let Some(skin) = self.skin_by_key_mut(key) {
             skin.set_model(model);
+            self.preview_only = false;
             if key != VIRTUAL_ACTIVE_SKIN_KEY {
                 self.skin_edits.entry(key.to_owned()).or_default().model = Some(model);
             }
@@ -397,10 +411,9 @@ impl SkinManageState {
                 .as_deref()
                 .is_some_and(|key| self.skin_by_key(key).is_none())
             {
+                self.preview_only = self.account_is_msa && self.virtual_active_skin.is_none();
                 self.selected_key = if self.virtual_active_skin.is_some() {
                     Some(VIRTUAL_ACTIVE_SKIN_KEY.to_owned())
-                } else if self.account_is_msa {
-                    None
                 } else {
                     self.list.skins.first().map(|skin| skin.name())
                 };
@@ -558,7 +571,7 @@ impl SkinManageState {
                 changed_accounts: false,
             };
         };
-        let Some(key) = self.selected_key.clone() else {
+        let Some(key) = self.selected_key.clone().filter(|_| !self.preview_only) else {
             if self.pending_cape_id != self.initial_cape_id {
                 let request_id = self.alloc_request_id();
                 self.pending_sync_gallery_name = None;
@@ -705,7 +718,7 @@ impl SkinManageState {
                     ui.spacing_mut().item_spacing.y = 6.0;
 
                     let model_h = 56.0_f32;
-                    let cape_h = (split_h * 0.36).clamp(180.0, 244.0);
+                    let cape_h = (split_h * 0.42).clamp(180.0, 290.0);
                     let preview_h = (split_h - model_h - cape_h - 12.0).max(120.0);
 
                     // Interactive 3D preview
@@ -718,7 +731,8 @@ impl SkinManageState {
                             |s| (
                                 Some(s.texture.clone()),
                                 s.model.is_slim(),
-                                self.effective_cape_id(&s.cape_id).to_owned(),
+                                if self.preview_only { self.pending_cape_id.clone() }
+                                else { self.effective_cape_id(&s.cape_id).to_owned() },
                             ),
                         );
                     let selected_cape_img = (!selected_cape_id.is_empty())
@@ -787,6 +801,7 @@ impl SkinManageState {
                         let has_skin = self.selected_key.is_some();
                         ui.add_enabled_ui(has_skin && !busy, |ui| {
                             ui.horizontal(|ui| {
+                                let slim_x = ui.cursor().left() + ui.available_width() * 0.5;
                                 let changed_classic = prism_radio(
                                     ui,
                                     &mut current_model,
@@ -794,6 +809,7 @@ impl SkinManageState {
                                     "Classic",
                                 )
                                 .changed();
+                                ui.add_space((slim_x - ui.cursor().left()).max(0.0));
                                 let changed_slim = prism_radio(
                                     ui,
                                     &mut current_model,
@@ -822,6 +838,7 @@ impl SkinManageState {
                         let mut active_cape_id = self
                             .selected_key
                             .as_deref()
+                            .filter(|_| !self.preview_only)
                             .and_then(|k| self.skin_by_key(k))
                             .map_or_else(
                                 || self.pending_cape_id.clone(),
@@ -894,9 +911,9 @@ impl SkinManageState {
                         }
 
                         if active_cape_id != prev_cape {
-                            if let Some(key) = self.selected_key.clone() {
+                            if let Some(key) = self.selected_key.clone().filter(|_| !self.preview_only) {
                                 self.edit_skin_cape(&key, active_cape_id.clone());
-                            } else if self.selected_key.is_none() && self.account_is_msa {
+                            } else if self.account_is_msa {
                                 self.pending_cape_id = active_cape_id.clone();
                                 self.cape_rev = self.cape_rev.wrapping_add(1);
                             }
@@ -917,7 +934,7 @@ impl SkinManageState {
                                     )
                                 {
                                     let max_w = (cape_inner_w - 8.0).max(40.0);
-                                    let max_h = remaining_h.clamp(48.0, 128.0);
+                                    let max_h = remaining_h.max(48.0);
                                     let sz = tex.size_vec2();
                                     let scale = (max_w / sz.x.max(1.0)).min(max_h / sz.y.max(1.0));
                                     ui.image((tex.id(), sz * scale));
@@ -1031,8 +1048,11 @@ impl SkinManageState {
                                         let is_virtual = key == VIRTUAL_ACTIVE_SKIN_KEY;
                                         if !is_virtual {
                                             resp.context_menu(|ui| {
-                                                self.select_skin(key.clone());
-                                                if ui.button(tr("Rename Skin")).clicked() {
+                                                if self.selected_key.as_ref() != Some(key) {
+                                                    self.select_skin(key.clone());
+                                                    self.preview_only = self.account_is_msa;
+                                                }
+                                                if ui.add(egui::Button::new(tr("Rename Skin")).shortcut_text("F2")).clicked() {
                                                     rename_requested = Some(key.clone());
                                                     ui.close_menu();
                                                 }
@@ -1246,13 +1266,11 @@ impl SkinManageState {
                 ui.add_enabled(
                     !busy,
                     egui::TextEdit::singleline(&mut self.url_input)
-                        .desired_width(input_w)
-                        .hint_text(tr("URL or username")),
+                        .desired_width(input_w),
                 );
 
-                let has_text = !self.url_input.trim().is_empty();
                 if ui
-                    .add_enabled(!busy && has_text, egui::Button::new(tr("Import URL")))
+                    .add_enabled(!busy, egui::Button::new(tr("Import URL")))
                     .clicked()
                 {
                     let req_id = self.next_request_id;
@@ -1264,8 +1282,8 @@ impl SkinManageState {
                     };
                 }
                 if ui
-                    .add_enabled(!busy && has_text, egui::Button::new(tr("Import user")))
-                    .clicked()
+                    .add_enabled(!busy, egui::Button::new(tr("Import user")))
+                    .clicked() && !self.url_input.trim().is_empty()
                 {
                     let req_id = self.next_request_id;
                     self.next_request_id += 1;
@@ -1298,7 +1316,7 @@ impl SkinManageState {
                         }
                     }
                     if let Some(name) = last_added {
-                        self.select_skin(name);
+                        self.preview_import_if_empty(name);
                     }
                 }
 
@@ -1368,6 +1386,7 @@ impl SkinManageState {
                             Ok(()) => {
                                 self.thumb_textures.remove(name);
                                 self.skin_edits.remove(name);
+                                self.preview_only = self.account_is_msa;
                                 self.selected_key = idx.and_then(|i| {
                                     self.list
                                         .skins
@@ -1574,7 +1593,29 @@ mod tests {
     }
 
     #[test]
-    fn msa_gallery_does_not_select_a_local_skin_or_offer_unowned_capes() -> anyhow::Result<()> {
+    fn gallery_import_preserves_existing_preview() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("skins");
+        std::fs::create_dir(&dir)?;
+        let file = root.path().join("AuditImport.png");
+        RgbaImage::from_pixel(64, 64, Rgba([40, 50, 60, 255])).save(dir.join("AuditGreen.png"))?;
+        RgbaImage::from_pixel(64, 64, Rgba([10, 20, 90, 255])).save(&file)?;
+        let mut state = SkinManageState::open(dir.clone(), None, false)?;
+        let imported = state.list.install_skin(&file, None)?;
+        state.preview_import_if_empty(imported);
+        assert_eq!(state.selected_key.as_deref(), Some("AuditGreen"));
+        let bytes = std::fs::read(&file)?;
+        assert!(state.on_url_imported(1, Ok((bytes.clone(), "AuditRemote".into(),
+            "https://example.test/remote.png".into()))).is_none());
+        assert_eq!(state.selected_key.as_deref(), Some("AuditGreen"));
+        for name in ["AuditImport", "AuditRemote"] {
+            assert_eq!(std::fs::read(&state.list.get(name).unwrap().path)?, bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn msa_gallery_previews_first_skin_without_upload_or_unowned_capes() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let mut list = SkinList::load(dir.path().to_owned(), None)?;
         let file = dir.path().join("Gallery.png");
@@ -1593,7 +1634,8 @@ mod tests {
             ..Default::default()
         };
         let mut state = SkinManageState::open(dir.path().to_owned(), Some(&account), false)?;
-        assert!(state.selected_key.is_none());
+        assert_eq!(state.selected_key.as_deref(), Some("Gallery"));
+        assert!(matches!(state.submit_accept(dir.path()), SkinDialogOutcome::Close { changed_accounts: false }));
         assert_eq!(state.capes.len(), 1);
         assert_eq!(state.capes[0].id, "owned");
         state.select_skin("Gallery".into());

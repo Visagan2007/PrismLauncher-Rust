@@ -416,6 +416,7 @@ pub(crate) struct InstanceJavaSettings {
     pub override_memory: bool,
     pub min_mb: Option<u32>,
     pub max_mb: Option<u32>,
+    pub permgen_mb: Option<u32>,
 }
 
 impl InstanceJavaSettings {
@@ -429,6 +430,7 @@ impl InstanceJavaSettings {
             override_memory: ini.enabled("OverrideMemory"),
             min_mb: ini.memory("MinMemAlloc", "MinMemoryAlloc").ok().flatten(),
             max_mb: ini.memory("MaxMemAlloc", "MaxMemoryAlloc").ok().flatten(),
+            permgen_mb: ini.get("PermGen").and_then(|value| value.parse().ok()),
         }
     }
 
@@ -1711,7 +1713,10 @@ fn listing_file<'a>(scratch: &'a mut OsString, directory: &Path, leaf: &str) -> 
 }
 
 fn file_stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
-    let metadata = fs::symlink_metadata(path).ok()?;
+    let mut metadata = fs::symlink_metadata(path).ok()?;
+    if metadata.is_symlink() && path.file_name().is_some_and(|name| name == PACK) {
+        metadata = linked_copy::read_profile_stamp(path)?;
+    }
     metadata.is_file().then(|| (metadata.len(), metadata.modified().ok()))
 }
 
@@ -1740,7 +1745,7 @@ fn instance_from_config(id: String, path: PathBuf, group: String, keep_broken: b
     let icon = config.icon
         .filter(|value| is_instance_id(value))
         .unwrap_or_else(|| "default".into());
-    let version = read_optional(&path.join(PACK)).and_then(|data| {
+    let version = linked_copy::read_profile(&path.join(PACK)).and_then(|data| {
         data.map(|data| {
             let profile: Value = serde_json::from_str(&data)?;
             Ok(profile["components"]

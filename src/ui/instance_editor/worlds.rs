@@ -42,12 +42,28 @@ pub(in crate::ui) struct WorldsPageState {
 }
 
 impl WorldsPageState {
+    pub(in crate::ui) fn data_packs_open(&self) -> bool {
+        self.data_packs_world.is_some()
+    }
+
     pub(in crate::ui) fn has_modal(&self) -> bool {
         self.modal.is_some() || self.data_packs_world.is_some()
     }
 
     pub(in crate::ui) fn invalidate(&mut self) {
         self.dirty = true;
+    }
+
+    pub(in crate::ui) fn clear_after_copy(&mut self, saves_dir: &Path) {
+        if self.cached_saves_dir.as_deref() == Some(saves_dir) {
+            self.selected_folders.clear();
+            self.last_clicked_folder = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn has_selected_world(&self) -> bool {
+        !self.selected_folders.is_empty()
     }
 
     fn sorted_indices(&mut self) -> Arc<Vec<usize>> {
@@ -479,9 +495,8 @@ impl Launcher {
             .collect();
         let single_sel_idx = (selected_indices.len() == 1).then(|| selected_indices[0]);
         let any_sel = !selected_indices.is_empty();
-        let any_has_icon = selected_indices
-            .iter()
-            .any(|&idx| worlds_snapshot[idx].path.join("icon.png").is_file());
+        // Qt exposes the icon path for selected worlds even when icon.png is absent.
+        let can_reset_icon = any_sel;
 
         // Keyboard shortcuts when no modal has focus
         let mut triggered_action: Option<PendingWorldAction> = None;
@@ -827,7 +842,7 @@ impl Launcher {
                                     }
                                 }
                             });
-                            if widgets::menu_item_button(menu_ui, any_has_icon, "Reset Icon")
+                            if widgets::menu_item_button(menu_ui, can_reset_icon, "Reset Icon")
                                 .clicked()
                             {
                                 triggered_reset_icon = true;
@@ -952,7 +967,7 @@ impl Launcher {
                             m.open_popup(ui.make_persistent_id("worlds_tools_btn_menu"));
                         });
                     }
-                    if widgets::widebar_button(ui, w, "Reset Icon", any_has_icon)
+                    if widgets::widebar_button(ui, w, "Reset Icon", can_reset_icon)
                         .on_hover_text(tr("Remove the custom icon of the selected world(s)."))
                         .clicked()
                     {
@@ -1065,9 +1080,9 @@ impl Launcher {
             && let Some(picked) = rfd::FileDialog::new()
                 .set_title("Select a Minecraft world zip")
                 .add_filter("Minecraft World Zip File", &["zip"])
-                .pick_file()
+                .pick_files()
         {
-            self.spawn_world_import(ui.ctx(), saves_dir.clone(), vec![picked]);
+            self.spawn_world_import(ui.ctx(), saves_dir.clone(), picked);
         }
 
         if triggered_reset_icon {
@@ -1127,7 +1142,6 @@ impl Launcher {
         // Modals
         let parent_enabled = ui.is_enabled();
         self.render_worlds_modals(ui.ctx(), parent_enabled);
-        self.render_world_datapacks_modal(ui.ctx(), instance, parent_enabled);
     }
 
     fn start_world_action(&mut self, action: PendingWorldAction) {
@@ -1162,7 +1176,10 @@ impl Launcher {
             }
             PendingWorldAction::DataPacks(world) => {
                 let folder = world.path.join("datapacks");
-                let _ = fs::create_dir_all(&folder);
+                if let Err(err) = fs::create_dir_all(&folder) {
+                    self.show_error(anyhow::Error::new(err).context("Create world data packs folder"));
+                    return;
+                }
                 self.editor_page_state.worlds_page.data_packs_world =
                     Some((world.display_name().to_owned(), folder));
             }
@@ -1318,69 +1335,128 @@ impl Launcher {
         }
     }
 
-    fn render_world_datapacks_modal(
+    pub(in crate::ui) fn render_world_datapacks_modal(
         &mut self,
         ctx: &Context,
         instance: &Instance,
         parent_enabled: bool,
     ) {
-        let Some((world_name, folder)) = self
-            .editor_page_state
-            .worlds_page
-            .data_packs_world
-            .clone()
-        else {
+        let Some((world_name, folder)) = self.editor_page_state.worlds_page.data_packs_world.clone() else {
             return;
         };
-        let mut keep = true;
         let screen = ctx.screen_rect();
-        let modal_w = (screen.width() * 0.72).clamp(520.0, 920.0);
-        let modal_h = (screen.height() * 0.75).clamp(400.0, 680.0);
-        let modal_id = Id::new(("world_datapacks_modal", &folder));
-        let resp = widgets::show_modal_with_enabled(
-            ctx,
-            modal_id,
-            egui::Modal::default_area(modal_id).interactable(parent_enabled),
-            None,
-            None,
-            parent_enabled,
-            |ui| {
-            if !parent_enabled {
-                ui.disable();
+        let size = vec2((screen.width() * 0.5).max(400.0), (screen.height() * 0.75).max(400.0));
+        let blocked = self.resource_browser.is_some()
+            || self.resource_update_dialog.is_some()
+            || self.editor_page_state.resource_page.has_modal();
+        let mut keep = true;
+        let mut detached = false;
+        if self.prefer_detached_dialogs() && !ctx.embed_viewports() {
+            let key = "DataPackDownloadGeometry";
+            let id = egui::ViewportId::from_hash_of(key);
+            let builder = egui::ViewportBuilder::default()
+                .with_title(format!("Data packs for {world_name}"))
+                .with_inner_size(size)
+                .with_min_inner_size([400.0, 400.0]);
+            let mut builder = crate::ui::NativeWindowState::detached_viewport(
+                ctx, id, builder, self.preferences.native_windows.get(key),
+            );
+            if let Some(icon) = self.artwork.app_window_icon() {
+                builder = builder.with_icon(icon);
             }
-            ui.set_width(modal_w);
-            let tab = self.prepare_resource_tab(ctx, instance, ResourceKind::DataPacks, Some(&folder));
-            let datapacks_title = tab.as_ref()
-                .ok()
-                .map_or_else(
-                    || format!("Data packs for {world_name}"),
-                    |tab| format!("Data packs for {world_name} ({})", tab.counts),
-                );
-            widgets::page_heading_label(ui, &datapacks_title);
-            ui.separator();
-            let content_h = (modal_h - 68.0).max(220.0);
-            self.draw_resource_tab(ui, instance, tab, modal_w - 8.0, content_h);
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui.add(egui::Button::new(tr("Help")).min_size(vec2(74.0, 24.0))).clicked() {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(
-                        "https://prismlauncher.org/wiki/help-pages/Data-packs/",
-                    ));
+            ctx.show_viewport_immediate(id, builder, |child, class| {
+                if class == egui::ViewportClass::Embedded {
+                    return;
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add(egui::Button::new(tr("Close")).min_size(vec2(74.0, 24.0)))
-                        .clicked()
-                    {
-                        keep = false;
-                    }
+                detached = true;
+                self.capture_native_window(key, child);
+                let close = child.input(|i| i.viewport().close_requested());
+                let popup = child.memory(|m| m.any_popup_open() || m.top_modal_layer().is_some());
+                egui::CentralPanel::default().show(child, |ui| {
+                    keep = self.world_data_packs_contents(
+                        ui, instance, &world_name, &folder, ui.available_size(), parent_enabled, blocked,
+                    );
                 });
+                if parent_enabled && !blocked && (close || (!popup && child.input_mut(|i|
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))))
+                {
+                    keep = false;
+                }
+                if !keep {
+                    child.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else if close {
+                    child.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
             });
-        });
-        if (parent_enabled && widgets::dialog_escape(ctx, &resp)) || !keep {
+        }
+        if !detached {
+            let modal_id = Id::new(("world_datapacks_modal", &folder));
+            let resp = widgets::show_modal_with_enabled(
+                ctx, modal_id, egui::Modal::default_area(modal_id).interactable(parent_enabled),
+                None, None, parent_enabled, |ui| {
+                    keep = self.world_data_packs_contents(
+                        ui, instance, &world_name, &folder, size, parent_enabled, blocked,
+                    );
+                },
+            );
+            if parent_enabled && !blocked && widgets::dialog_escape(ctx, &resp) {
+                keep = false;
+            }
+        }
+        if !keep {
             self.editor_page_state.worlds_page.data_packs_world = None;
             self.editor_page_state.resource_page.clear_selection_and_modals();
+            if detached {
+                self.save_preferences();
+            }
         }
+    }
+
+    fn world_data_packs_contents(
+        &mut self,
+        ui: &mut Ui,
+        instance: &Instance,
+        world_name: &str,
+        folder: &Path,
+        size: egui::Vec2,
+        parent_enabled: bool,
+        blocked: bool,
+    ) -> bool {
+        let mut keep = true;
+        let (modal_w, modal_h) = (size.x, size.y);
+        if !parent_enabled {
+            ui.disable();
+        }
+        let ctx = ui.ctx().clone();
+        ui.set_width(modal_w);
+        let tab = self.prepare_resource_tab(&ctx, instance, ResourceKind::DataPacks, Some(folder));
+        let datapacks_title = tab.as_ref()
+            .ok()
+            .map_or_else(
+                || format!("Data packs for {world_name}"),
+                |tab| format!("Data packs for {world_name} ({})", tab.counts),
+            );
+        widgets::page_heading_label(ui, &datapacks_title);
+        ui.separator();
+        let content_h = (modal_h - 68.0).max(220.0);
+        self.draw_resource_tab(ui, instance, tab, modal_w - 8.0, content_h);
+        ui.add_space(6.0);
+        ui.add_enabled_ui(!blocked, |ui| ui.horizontal(|ui| {
+            if ui.add(egui::Button::new(tr("Help")).min_size(vec2(74.0, 24.0))).clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(
+                    "https://prismlauncher.org/wiki/help-pages/Data-packs/",
+                ));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(egui::Button::new(tr("Close")).min_size(vec2(74.0, 24.0)))
+                    .clicked()
+                {
+                    keep = false;
+                }
+            });
+        }));
+        keep
     }
 }
 
@@ -1465,6 +1541,58 @@ fn launch_world_tool(world_path: &Path, command_template: &str) -> anyhow::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn world_data_packs_detach_and_close_without_closing_editor() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = crate::instances::Store::new(root.path().into())?;
+        let instance = store.create("Data Pack Fixture", "", "1.21.1", "grass")?;
+        let folder = instance.game_dir().join("saves/Origin/datapacks");
+        fs::create_dir_all(&folder)?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        launcher.preferences.detach_dialogs = true;
+        launcher.editor_page_state.worlds_page.data_packs_world = Some(("Origin".into(), folder));
+        ctx.set_embed_viewports(false);
+        let frames = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = frames.clone();
+        Context::set_immediate_viewport_renderer(move |ctx, child| {
+            assert_eq!(child.builder.title.as_deref(), Some("Data packs for Origin"));
+            assert_eq!(child.builder.inner_size, Some(vec2(600.0, 600.0)));
+            let mut input = egui::RawInput {
+                viewport_id: child.ids.this,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 600.0))),
+                ..Default::default()
+            };
+            let info = input.viewports.entry(child.ids.this).or_default();
+            info.parent = Some(child.ids.parent);
+            info.inner_rect = input.screen_rect;
+            if counter.get() >= 1 {
+                info.events.push(egui::ViewportEvent::Close);
+            }
+            let out = ctx.run(input, child.viewport_ui_cb);
+            let texts = crate::ui::shell_tests::collect_all_texts(&out);
+            for label in ["Help", "Close"] {
+                assert!(texts.iter().any(|(t, rect)| t == label && rect.bottom() <= 600.0), "{label}");
+            }
+            counter.set(counter.get() + 1);
+        });
+        let frame = |launcher: &mut Launcher, enabled| {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 800.0))),
+                ..Default::default()
+            }, |ctx| launcher.render_world_datapacks_modal(ctx, &instance, enabled));
+        };
+        frame(&mut launcher, true);
+        assert!(launcher.editor_page_state.worlds_page.data_packs_open());
+        frame(&mut launcher, false);
+        assert!(launcher.editor_page_state.worlds_page.data_packs_open());
+        frame(&mut launcher, true);
+        assert!(!launcher.editor_page_state.worlds_page.has_modal());
+        assert!(launcher.preferences.native_windows.contains_key("DataPackDownloadGeometry"));
+        assert!(frames.get() >= 3);
+        Ok(())
+    }
 
     #[test]
     fn world_join_requires_support_and_nonempty_folder_name() {

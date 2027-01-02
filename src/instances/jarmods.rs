@@ -11,9 +11,11 @@ use tempfile::NamedTempFile;
 use uuid::Uuid;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
-use super::{PACK, is_directory, is_file, is_instance_id, read_optional, safe_zip_path, write_atomic};
+use super::{PACK, is_directory, is_file, is_instance_id, safe_zip_path, write_atomic};
 
 const PREFIX: &str = "custom.jarmod.";
+pub(super) const CUSTOM_JAR: &str = "customjar";
+pub(super) const CUSTOM_FILENAME: &str = "customjar-1.jar";
 const MAX_PATCH: u64 = 1024 * 1024;
 const MAX_JAR_MODS: usize = 256;
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
@@ -24,7 +26,7 @@ const MAX_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_EXPANDED_BYTES: u64 = 1024 * 1024 * 1024;
 
 pub(crate) fn is_local_jar_mod(uid: &str) -> bool {
-    uid.strip_prefix(PREFIX)
+    uid == CUSTOM_JAR || uid.strip_prefix(PREFIX)
         .is_some_and(|id| !id.is_empty() && is_instance_id(uid))
 }
 
@@ -38,22 +40,24 @@ pub(crate) fn replace_minecraft_jar(instance_path: &Path, source: &Path) -> Resu
 
 fn install_jar_mod(instance_path: &Path, source: &Path, replace_main: bool) -> Result<()> {
     let profile = instance_path.join(PACK);
-    let raw = read_optional(&profile)?.context("Instance component profile is missing")?;
+    let raw = super::linked_copy::read_profile(&profile)?.context("Instance component profile is missing")?;
     let mut contents: Value = serde_json::from_str(&raw)?;
     let components = contents["components"]
         .as_array_mut()
         .context("Instance has no component list")?;
 
     let id = Uuid::new_v4().to_string();
-    let uid = format!("{PREFIX}{id}");
-    let filename = format!("{id}.jar");
+    let (uid, filename, coordinate, folder, label) = if replace_main {
+        (CUSTOM_JAR.to_owned(), CUSTOM_FILENAME.to_owned(), "custom:customjar:1".to_owned(), "libraries", "custom jar")
+    } else {
+        (format!("{PREFIX}{id}"), format!("{id}.jar"), format!("custom.jarmods:{id}:1"), "jarmods", "jar mod")
+    };
     let title = source
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or("Minecraft");
-    let label = if replace_main { "main jar" } else { "jar mod" };
     let display_name = format!("{title} ({label})");
-    let jarmods = instance_path.join("jarmods");
+    let destination = instance_path.join(folder);
     let patches = instance_path.join("patches");
     let mut patch = json!({
         "formatVersion": 1,
@@ -61,7 +65,7 @@ fn install_jar_mod(instance_path: &Path, source: &Path, replace_main: bool) -> R
         "uid": uid,
     });
     let library = json!({
-        "name": format!("custom.jarmods:{id}:1"),
+        "name": coordinate,
         "MMC-hint": "local", "MMC-filename": filename, "MMC-displayname": title,
     });
     let mut superseded = Vec::new();
@@ -71,6 +75,9 @@ fn install_jar_mod(instance_path: &Path, source: &Path, replace_main: bool) -> R
             let Some(existing_uid) = entry["uid"].as_str().filter(|uid| is_local_jar_mod(uid)) else {
                 return true;
             };
+            if existing_uid == CUSTOM_JAR {
+                return false;
+            }
             let path = patches.join(format!("{existing_uid}.json"));
             let Some(main) = read_jar_mod_patch(&path)
                 .ok()
@@ -88,30 +95,50 @@ fn install_jar_mod(instance_path: &Path, source: &Path, replace_main: bool) -> R
     components.push(json!({"uid": uid, "cachedName": display_name}));
     let updated_profile = serde_json::to_vec_pretty(&contents)?;
 
-    fs::create_dir_all(&jarmods)?;
+    fs::create_dir_all(&destination)?;
     fs::create_dir_all(&patches)?;
-    let jar_path = jarmods.join(&filename);
+    ensure!(is_directory(&destination) && is_directory(&patches), "Invalid component directory");
+    let jar_path = destination.join(&filename);
     let patch_path = patches.join(format!("{uid}.json"));
-    let mut jar = NamedTempFile::new_in(&jarmods)?;
+    let mut jar = NamedTempFile::new_in(&destination)?;
     io::copy(&mut File::open(source)?, jar.as_file_mut())?;
     jar.as_file().sync_all()?;
     let mut patch_file = NamedTempFile::new_in(&patches)?;
     serde_json::to_writer_pretty(patch_file.as_file_mut(), &patch)?;
     patch_file.as_file().sync_all()?;
 
-    jar.persist_noclobber(&jar_path)?;
-    if let Err(error) = patch_file.persist_noclobber(&patch_path) {
-        let _ = fs::remove_file(&jar_path);
-        return Err(error.into());
-    }
-    if let Err(error) = write_atomic(&profile, &updated_profile) {
-        let _ = fs::remove_file(&patch_path);
-        let _ = fs::remove_file(&jar_path);
+    // The fixed upstream paths can already exist. Keep both originals until
+    // the new profile commits, including when Windows has the profile locked.
+    let backup = tempfile::tempdir_in(instance_path)?;
+    let mut originals = Vec::new();
+    let mut installed = Vec::new();
+    let result: Result<()> = (|| {
+        for (file, path) in [(jar, &jar_path), (patch_file, &patch_path)] {
+            if replace_main && path.try_exists()? {
+                ensure!(is_file(path), "Invalid component file {}", path.display());
+                let saved = backup.path().join(path.file_name().unwrap());
+                fs::rename(path, &saved)?;
+                originals.push((saved, path));
+            }
+            file.persist_noclobber(path)?;
+            installed.push(path);
+        }
+        write_atomic(&profile, &updated_profile)
+    })();
+    if let Err(error) = result {
+        for path in installed {
+            let _ = fs::remove_file(path);
+        }
+        for (saved, path) in originals {
+            if let Err(restore) = fs::rename(saved, path) {
+                return Err(error.context(format!("Restore failed ({restore}). Backup: {}", backup.keep().display())));
+            }
+        }
         return Err(error);
     }
     for (patch, filename) in superseded {
         if is_instance_id(&filename) {
-            let _ = fs::remove_file(jarmods.join(filename));
+            let _ = fs::remove_file(instance_path.join("jarmods").join(filename));
         }
         let _ = fs::remove_file(patch);
     }
@@ -135,7 +162,7 @@ struct JarModPatch {
 
 #[derive(Deserialize)]
 struct LocalJarMod {
-    #[serde(rename = "MMC-filename")]
+    #[serde(default, rename = "MMC-filename")]
     filename: String,
     #[serde(rename = "MMC-hint")]
     hint: String,
@@ -161,7 +188,7 @@ pub(crate) fn resolve_jar_mods(instance: &Path, components: &[String]) -> Result
     let patches = instance.join("patches");
     let jarmods = instance.join("jarmods");
     ensure!(
-        is_directory(&patches) && is_directory(&jarmods),
+        is_directory(&patches),
         "Jar mod directories are unavailable"
     );
     let mut main_jar = None;
@@ -175,12 +202,22 @@ pub(crate) fn resolve_jar_mods(instance: &Path, components: &[String]) -> Result
             patch.uid == *uid && (!patch.jar_mods.is_empty() || patch.main_jar.is_some()),
             "Invalid jar mod component {uid}"
         );
-        if let Some(mj) = patch.main_jar {
+        if let Some(mut mj) = patch.main_jar {
+            let base = if uid == CUSTOM_JAR {
+                // Qt derives this filename from the Gradle coordinate.
+                if mj.filename.is_empty() {
+                    mj.filename = CUSTOM_FILENAME.into();
+                }
+                instance.join("libraries")
+            } else {
+                jarmods.clone()
+            };
+            ensure!(is_directory(&base), "Missing main jar directory");
             ensure!(
                 is_instance_id(&mj.filename) && mj.hint == "local",
                 "Unsupported main jar in component {uid}"
             );
-            let path = jarmods.join(&mj.filename);
+            let path = base.join(&mj.filename);
             ensure!(
                 is_file(&path),
                 "Replacement Minecraft JAR {} is missing. Restore it or remove the replacement in Edit → Version.",
@@ -189,6 +226,7 @@ pub(crate) fn resolve_jar_mods(instance: &Path, components: &[String]) -> Result
             main_jar = Some(path);
         }
         for item in patch.jar_mods {
+            ensure!(is_directory(&jarmods), "Missing jar mod directory");
             ensure!(
                 is_instance_id(&item.filename) && item.hint == "local",
                 "Unsupported file in jar mod component {uid}"
@@ -494,8 +532,24 @@ mod tests {
             .filter(|uid| is_local_jar_mod(uid))
             .collect();
         let resolved = resolve_jar_mods(&inst.path, &local_uids)?;
-        assert!(resolved.main_jar.is_some());
+        let target = inst.path.join("libraries/customjar-1.jar");
+        assert_eq!(resolved.main_jar.as_ref(), Some(&target));
         assert_eq!(resolved.jar_mods.len(), 1);
+        let config = inst.path.join("patches/customjar.json");
+        let mut patch: Value = serde_json::from_reader(File::open(&config)?)?;
+        assert_eq!(patch["name"], "custom-client (custom jar)");
+        assert_eq!(patch["mainJar"]["name"], "custom:customjar:1");
+        patch["mainJar"].as_object_mut().unwrap().remove("MMC-filename");
+        fs::write(&config, serde_json::to_vec(&patch)?)?;
+        assert_eq!(resolve_jar_mods(&inst.path, &local_uids)?.main_jar, Some(target.clone()));
+        replace_minecraft_jar(&inst.path, &addon)?;
+        assert_eq!(fs::read(&target)?, fs::read(&addon)?);
+        let components = crate::instances::components::load_instance_components(&inst)?;
+        assert_eq!(components.iter().filter(|c| c.uid == CUSTOM_JAR).count(), 1);
+        let index = components.iter().position(|c| c.uid == CUSTOM_JAR).unwrap();
+        store.remove_component(&inst, index)?;
+        assert!(!target.exists() && !config.exists());
+        assert!(resolved.jar_mods[0].is_file());
         Ok(())
     }
 
@@ -544,7 +598,7 @@ mod tests {
             .main_jar
             .context("Missing installed main JAR")?;
         assert_eq!(fs::read(jar)?, fs::read(original)?);
-        for folder in ["jarmods", "patches"] {
+        for folder in ["libraries", "patches"] {
             assert_eq!(fs::read_dir(instance.path.join(folder))?.count(), 1);
         }
         Ok(())

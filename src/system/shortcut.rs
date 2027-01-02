@@ -112,7 +112,12 @@ pub(crate) fn create_with_options(
     let root = root
         .canonicalize()
         .context("Open the launcher data folder")?;
-    let args = launch_arguments(&root, id, &options);
+    // A normal Windows shortcut should follow the installation's default location.
+    // Preserve explicit roots for portable test profiles and environment overrides.
+    let use_default = cfg!(windows)
+        && std::env::var_os("PRISM_RUST_DIR").is_none()
+        && crate::instances::default_root().canonicalize().is_ok_and(|path| path == root);
+    let args = launch_arguments((!use_default).then_some(root.as_path()), id, &options);
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -169,16 +174,15 @@ pub(crate) fn create_with_options(
 }
 
 fn launch_arguments<'a>(
-    root: &'a Path,
+    root: Option<&'a Path>,
     id: &'a str,
     options: &ShortcutOptions<'a>,
 ) -> Vec<&'a OsStr> {
-    let mut args = vec![
-        OsStr::new("--data-dir"),
-        root.as_os_str(),
-        OsStr::new("--launch"),
-        OsStr::new(id),
-    ];
+    let mut args = Vec::with_capacity(8);
+    if let Some(root) = root {
+        args.extend([OsStr::new("--data-dir"), root.as_os_str()]);
+    }
+    args.extend([OsStr::new("--launch"), OsStr::new(id)]);
     match options.target {
         Some(LaunchTarget::World(world)) => args.extend([OsStr::new("--world"), OsStr::new(world)]),
         Some(LaunchTarget::Server(server)) => {
@@ -370,7 +374,7 @@ mod windows_link {
             PathBuf::from(OsString::from_wide(&buffer[..end]))
         }
 
-        fn create_and_read_fixture(folder: &Path) -> Result<()> {
+        fn create_and_read_fixture(folder: &Path, default_location: bool) -> Result<()> {
             const TITLE: &str = "World in München";
             const INSTANCE: &str = "Cozy World % &";
             const PROFILE: &str = "Fixture Player";
@@ -378,7 +382,7 @@ mod windows_link {
             std::fs::create_dir(&data)?;
             let icon = data.join("Fixture Icon.ico");
             std::fs::write(&icon, include_bytes!("../../assets/app-icon.ico"))?;
-            let target = LaunchTarget::World("Saves & Memories".into());
+            let target = LaunchTarget::World(if default_location { "Boreal" } else { "Saves & Memories" }.into());
             let options = ShortcutOptions {
                 name: TITLE,
                 target: Some(&target),
@@ -386,7 +390,14 @@ mod windows_link {
                 icon: Some(&icon),
             };
             let shortcut = folder.join(file_name(TITLE));
-            create_with_options(&shortcut, &data, INSTANCE, options)?;
+            if default_location {
+                // Simulate the default location without touching the user's real data folder.
+                let args = launch_arguments(None, INSTANCE, &options);
+                let bytes = contents(folder, &std::env::current_exe()?, &data, &args, &options)?;
+                std::fs::write(&shortcut, bytes)?;
+            } else {
+                create_with_options(&shortcut, &data, INSTANCE, options)?;
+            }
 
             let _apartment = Apartment::enter()?;
             let shortcut = wide(shortcut.as_os_str())?;
@@ -407,7 +418,7 @@ mod windows_link {
             }
 
             let command = crate::commandline::parse(decoded_args(&arguments)?)?;
-            assert_eq!(command.data_dir, Some(data.canonicalize()?));
+            assert_eq!(command.data_dir, (!default_location).then_some(data.canonicalize()?));
             let launch = command.launch.context("Missing instance launch options")?;
             assert_eq!(launch.instance_id, INSTANCE);
             assert_eq!(launch.target, Some(target));
@@ -427,7 +438,8 @@ mod windows_link {
 
         #[test]
         fn native_link_passes_exact_world_profile_and_icon_to_windows() -> Result<()> {
-            create_and_read_fixture(tempfile::tempdir()?.path())
+            create_and_read_fixture(tempfile::tempdir()?.path(), false)?;
+            create_and_read_fixture(tempfile::tempdir()?.path(), true)
         }
 
         #[test]
@@ -438,7 +450,7 @@ mod windows_link {
                 .context("Set PRISM_SHORTCUT_FIXTURE_DIRECTORY to a new absolute directory")?;
             ensure!(folder.is_absolute(), "Use an absolute fixture directory");
             std::fs::create_dir(&folder).context("Create new shortcut fixture directory")?;
-            create_and_read_fixture(&folder)
+            create_and_read_fixture(&folder, false)
         }
     }
 }
@@ -734,7 +746,11 @@ mod tests {
             profile: Some("User"),
             icon: None,
         };
-        let args = launch_arguments(Path::new("./install"), "My Instance", &options);
+        assert_eq!(
+            launch_arguments(None, "My Instance", &options),
+            ["--launch", "My Instance", "--world", "Cozy World", "--profile", "User"].map(OsStr::new)
+        );
+        let args = launch_arguments(Some(Path::new("./install")), "My Instance", &options);
         assert_eq!(
             args,
             [
@@ -760,7 +776,7 @@ mod tests {
             profile: None,
             icon: None,
         };
-        let args = launch_arguments(Path::new("/tmp/data"), name, &options);
+        let args = launch_arguments(Some(Path::new("/tmp/data")), name, &options);
         let contents = desktop_file(Path::new("/opt/Prism Rust"), &args, &options).unwrap();
         assert!(contents.contains(r#"Name=say "hi" \\ $HOME %F\nworld"#));
         assert!(contents.contains(r#"Exec="/opt/Prism Rust" "--data-dir" "/tmp/data" "--launch" "say \\"hi\\" \\\\ \\$HOME %%F\nworld""#));

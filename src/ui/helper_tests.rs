@@ -29,6 +29,7 @@ fn paused_log_sink_preserves_existing_lines_and_resumes_without_backlog() {
     sink.set_paused(true);
     assert!(sink.paused());
     assert!(!producer.push("while paused".into()));
+    assert!(!producer.push("Clipboard copy at: test time".into()));
 
     let mut visible = VecDeque::new();
     sink.drain_into(&mut visible);

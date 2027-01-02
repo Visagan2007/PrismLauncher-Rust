@@ -458,8 +458,31 @@ fn open_regular_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Renames a world by rewriting `Data.LevelName` inside its gzipped `level.dat`.
+/// Rename the save folder and the title together, without replacing a sibling save.
 pub fn rename_world(world_path: &Path, new_name: &str) -> Result<()> {
+    let name = new_name.trim();
+    ensure!(!name.is_empty(), "World name cannot be empty");
+    let parent = world_path.parent().context("World path has no parent directory")?;
+    let meta = fs::symlink_metadata(world_path)?;
+    ensure!(meta.is_dir() && is_plain_entry(&meta), "Invalid world directory");
+    let level = fs::symlink_metadata(world_path.join("level.dat"))?;
+    ensure!(level.is_file() && is_plain_entry(&level), "Invalid level.dat");
+    let folder = sanitize_world_folder_name(name);
+    if world_path == parent.join(&folder) {
+        return set_world_title(world_path, name);
+    }
+    let dest = move_world_to_unique_folder(world_path, parent, &folder)?;
+    if let Err(error) = set_world_title(&dest, name) {
+        if world_path.try_exists()? || fs::rename(&dest, world_path).is_err() {
+            return Err(error.context(format!("Could not restore folder. The save is in {}", dest.display())));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Updates the display name by rewriting `Data.LevelName` inside its gzipped `level.dat`.
+fn set_world_title(world_path: &Path, new_name: &str) -> Result<()> {
     let trimmed = new_name.trim();
     ensure!(!trimmed.is_empty(), "World name cannot be empty");
     let level_dat = world_path.join("level.dat");
@@ -514,7 +537,7 @@ pub fn copy_world_with_name_with_progress(
         .context("World path has no parent directory")?;
     let dest = copy_world_directory(world_path, parent, trimmed, progress, None)?;
     if dest.join("level.dat").is_file() {
-        let _ = rename_world(&dest, trimmed);
+        let _ = set_world_title(&dest, trimmed);
     }
     Ok(dest)
 }
@@ -828,7 +851,6 @@ fn install_world_archive_with_step(
         .next()
         .filter(|s| !s.is_empty())
         .unwrap_or(fallback_stem);
-    let folder_base = sanitize_world_folder_name(desired_folder);
 
     let mut total_bytes = 0_u64;
     let mut total_files = 0_u64;
@@ -936,6 +958,14 @@ fn install_world_archive_with_step(
     }
 
     check_world_cancelled(progress, "World import")?;
+    // Prefer the world title. Older or unreadable saves keep their archive folder name.
+    let level_name = read_gzip_nbt(&staging.path().join("level.dat"))
+        .and_then(|bytes| nbt::read_level_data(&bytes))
+        .ok()
+        .and_then(|level| level.name)
+        .filter(|name| !name.trim().is_empty());
+    let folder_base = sanitize_world_folder_name(level_name.as_deref().unwrap_or(desired_folder));
+    check_world_cancelled(progress, "World import")?;
     let dest = allocate_world_dir(saves_dir, &folder_base, staging)?;
     if let Some(s) = step {
         if total_bytes > 0 {
@@ -1020,6 +1050,12 @@ fn allocate_world_dir(
     base_name: &str,
     staging: tempfile::TempDir,
 ) -> Result<PathBuf> {
+    let dest = move_world_to_unique_folder(staging.path(), parent, base_name)?;
+    let _ = staging.keep();
+    Ok(dest)
+}
+
+fn move_world_to_unique_folder(source: &Path, parent: &Path, base_name: &str) -> Result<PathBuf> {
     for index in 0..=1000_u32 {
         let candidate = if index == 0 {
             base_name.to_owned()
@@ -1032,11 +1068,8 @@ fn allocate_world_dir(
             Ok(_) => continue,
             Err(err) => return Err(err.into()),
         }
-        match fs::rename(staging.path(), &dest) {
-            Ok(()) => {
-                let _ = staging.keep();
-                return Ok(dest);
-            }
+        match fs::rename(source, &dest) {
+            Ok(()) => return Ok(dest),
             Err(err)
                 if matches!(
                     err.kind(),
@@ -1514,9 +1547,21 @@ mod tests {
         named_tag(&mut data, 1, "hardcore", &[1]);
         write_level_dat(&world, &root_with_data(data))?;
 
-        rename_world(&world, "Renamed World")?;
-        let parsed = parse_world(&world)?;
-        assert_eq!(parsed.level_name, "Renamed World");
+        let packs = world.join("datapacks");
+        fs::create_dir(&packs)?;
+        fs::write(packs.join("SampleData.zip"), b"pack")?;
+        let copied = copy_world_with_name(&world, "Audit World")?;
+        rename_world(&copied, "World Match")?;
+        assert!(!copied.exists());
+        let renamed = world.with_file_name("World Match");
+        assert_eq!(parse_world(&renamed)?.level_name, "World Match");
+        for save in [&world, &renamed] {
+            assert_eq!(fs::read(save.join("datapacks/SampleData.zip"))?, b"pack");
+        }
+        rename_world(&world, "World Match")?;
+        assert!(!world.exists());
+        let parsed = parse_world(&world.with_file_name("World Match_1"))?;
+        assert_eq!(parsed.level_name, "World Match");
         assert_eq!(parsed.game_mode, "Creative");
         assert_eq!(parsed.seed, 987654321);
         assert!(parsed.hardcore);
@@ -1590,7 +1635,15 @@ mod tests {
             zw.finish()?;
         }
         let installed = install_world_zip(&saves, &zip_path)?;
-        assert_eq!(installed.file_name().and_then(|s| s.to_str()), Some("PackedWorld"));
+        assert_eq!(installed, saves.join("Origin Name"));
+        let second = dir.path().join("Second World.zip");
+        fs::copy(&zip_path, &second)?;
+        let batch = install_world_inputs_with_progress(&saves, &[zip_path, second], None)?;
+        assert!(batch.errors.is_empty());
+        assert_eq!(batch.imported, vec![saves.join("Origin Name_1"), saves.join("Origin Name_2")]);
+        for path in batch.imported {
+            assert_eq!(fs::read(path.join("level.dat"))?, fs::read(world.join("level.dat"))?);
+        }
         let mut parsed_installed = parse_world(&installed)?;
         assert_eq!(parsed_installed.seed, 42);
         parsed_installed.size_bytes = 9_762_242;

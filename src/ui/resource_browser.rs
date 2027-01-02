@@ -207,15 +207,10 @@ impl UnifiedVersion {
     }
 
     pub(in crate::ui) fn display_label(&self, installed: bool, selected: bool) -> String {
-        let base = if !self.version_number.is_empty() {
-            &self.version_number
+        let mut text = if self.name.is_empty() {
+            self.version_number.clone()
         } else {
-            &self.name
-        };
-        let mut text = if !self.name.is_empty() && self.name != *base {
-            format!("{} ({})", self.name, base)
-        } else {
-            base.to_owned()
+            self.name.clone()
         };
         text.push_str(&format!(" [{}]", self.version_type));
         if installed {
@@ -401,7 +396,6 @@ enum ReviewModalState {
         items: Vec<ReviewItem>,
         warnings: Vec<String>,
         roots_expanded: bool,
-        show_deps: bool,
     },
 }
 
@@ -439,16 +433,18 @@ pub(in crate::ui) struct ResourceUpdateReport {
     pub(in crate::ui) kind: ResourceKind,
     pub(in crate::ui) updates: Vec<PendingResourceUpdate>,
     pub(in crate::ui) failed_checks: Vec<(String, String, Option<String>)>,
+    pub(in crate::ui) unavailable_paths: Vec<PathBuf>,
     pub(in crate::ui) skipped_no_metadata: Vec<String>,
     pub(in crate::ui) warnings: Vec<String>,
 }
 
 pub(in crate::ui) enum ResourceUpdateCheckEvent {
+    Identified(u64, Vec<ResourceEntry>),
     Completed(u64, ResourceUpdateReport),
     Cancelled(u64),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::ui) struct ResourceBrowserFilters {
     pub(in crate::ui) mc_versions: Vec<String>,
     pub(in crate::ui) mc_version_input: String,
@@ -555,7 +551,26 @@ struct ActiveSelection {
     version_index: Option<usize>,
 }
 
+// Qt keeps one page alive per provider. The search box and download queue are shared.
+#[derive(Default)]
+struct ProviderPage {
+    submitted_query: Option<String>,
+    search_deadline: Option<Instant>,
+    filters_open: bool,
+    filters: ResourceBrowserFilters,
+    show_all_mc_versions: bool,
+    loaders_expanded: bool,
+    search_request: Request<()>,
+    projects: Vec<UnifiedProject>,
+    project_sides: HashMap<(ProviderTab, String), (Option<String>, Option<String>)>,
+    search_offset: usize,
+    next_offset: Option<usize>,
+    selection: Option<ActiveSelection>,
+    pending_toggle: Option<(ProviderTab, String)>,
+}
+
 pub(in crate::ui) struct ResourceBrowserModal {
+    other_page: ProviderPage,
     pub(in crate::ui) kind: ResourceKind,
     pub(in crate::ui) target_folder: PathBuf,
     pub(in crate::ui) instance_mc_version: String,
@@ -622,6 +637,7 @@ impl ResourceBrowserModal {
             installed_ids,
             installed_dependencies: Default::default(),
             active_provider: ProviderTab::Modrinth,
+            other_page: ProviderPage { filters: filters.clone(), ..Default::default() },
             flame_client: flame_client.map(Arc::new),
             search_query: String::new(),
             submitted_query: None,
@@ -687,6 +703,7 @@ impl ResourceBrowserModal {
 
     pub(in crate::ui) fn with_disclosure_filter(mut self, filter: &[String]) -> Self {
         self.filters.exclude_disclosures = filter.to_vec();
+        self.other_page.filters.exclude_disclosures = filter.to_vec();
         self
     }
 
@@ -759,7 +776,49 @@ impl ResourceBrowserModal {
         format!("resource-browser-{}", self.kind.id())
     }
 
+    fn switch_provider(&mut self, provider: ProviderTab) {
+        use std::mem::swap;
+        if self.active_provider == provider {
+            return;
+        }
+        self.active_provider = provider;
+        let page = &mut self.other_page;
+        swap(&mut self.submitted_query, &mut page.submitted_query);
+        swap(&mut self.search_deadline, &mut page.search_deadline);
+        swap(&mut self.filters_open, &mut page.filters_open);
+        swap(&mut self.filters, &mut page.filters);
+        swap(&mut self.show_all_mc_versions, &mut page.show_all_mc_versions);
+        swap(&mut self.loaders_expanded, &mut page.loaders_expanded);
+        swap(&mut self.search_request, &mut page.search_request);
+        swap(&mut self.projects, &mut page.projects);
+        swap(&mut self.project_sides, &mut page.project_sides);
+        swap(&mut self.search_offset, &mut page.search_offset);
+        swap(&mut self.next_offset, &mut page.next_offset);
+        swap(&mut self.selection, &mut page.selection);
+        swap(&mut self.pending_toggle, &mut page.pending_toggle);
+    }
+
     pub(in crate::ui) fn receive(
+        &mut self,
+        event: ResourceBrowserEvent,
+        ctx: &Context,
+        tx: &mpsc::Sender<super::Event>,
+    ) -> Option<Result<DownloadReport>> {
+        // Finish in-flight searches and version requests on their originating page.
+        let origin = match &event {
+            ResourceBrowserEvent::Search(_, provider, _)
+            | ResourceBrowserEvent::Versions(_, provider, _, _)
+            | ResourceBrowserEvent::Details(_, provider, _, _) => *provider,
+            _ => self.active_provider,
+        };
+        let visible = self.active_provider;
+        self.switch_provider(origin);
+        let result = self.receive_page_event(event, ctx, tx);
+        self.switch_provider(visible);
+        result
+    }
+
+    fn receive_page_event(
         &mut self,
         event: ResourceBrowserEvent,
         ctx: &Context,
@@ -815,7 +874,7 @@ impl ResourceBrowserModal {
                 self.sync_selection_version_index();
                 if ready_toggle {
                     self.pending_toggle = None;
-                    self.toggle_current_selection();
+                    self.queue_first_matching_version();
                 }
                 None
             }
@@ -854,7 +913,6 @@ impl ResourceBrowserModal {
                             items,
                             warnings,
                             roots_expanded: true,
-                            show_deps: true,
                         };
                         self.review_step = true;
                     }
@@ -1216,6 +1274,7 @@ impl ResourceBrowserModal {
         enabled: bool,
         native: bool,
     ) -> BrowserAction {
+        let popup_was_open = ctx.memory(|m| m.any_popup_open());
         let mut action = BrowserAction::KeepOpen;
         let screen = ctx.screen_rect().size();
         let (dlg_w, dlg_h) = if native {
@@ -1365,7 +1424,7 @@ impl ResourceBrowserModal {
                     self.confirm_close = false;
                 }
             }
-        } else if enabled && !has_overlay && !self.downloading {
+        } else if enabled && !has_overlay && !self.downloading && !popup_was_open {
             let close_requested = if let Some(ref modal) = modal {
                 widgets::dialog_escape(ctx, modal)
             } else {
@@ -1443,16 +1502,7 @@ impl ResourceBrowserModal {
                             fg,
                         );
                         if resp.clicked() && self.active_provider != provider {
-                            self.active_provider = provider;
-                            self.projects.clear();
-                            self.project_sides.clear();
-                            self.icons.clear();
-                            self.selection = None;
-                            self.pending_toggle = None;
-                            self.next_offset = None;
-                            self.search_request = Request::Idle;
-                            // ResourceDownloadDialog::selectedPageChanged copies search term and triggers search
-                            self.submitted_query = None;
+                            self.switch_provider(provider);
                             ctx.request_repaint();
                         }
                     }
@@ -1484,7 +1534,7 @@ impl ResourceBrowserModal {
             };
             if help_clicked {
                 let slug = match self.kind {
-                    ResourceKind::Mods | ResourceKind::CoreMods | ResourceKind::NilMods => "Download-mods",
+                    ResourceKind::Mods | ResourceKind::CoreMods | ResourceKind::NilMods => "Mod-platform",
                     ResourceKind::ResourcePacks | ResourceKind::TexturePacks => "Download-resource-packs",
                     ResourceKind::DataPacks => "Download-data-packs",
                     ResourceKind::ShaderPacks => "Download-shader-packs",
@@ -1543,7 +1593,6 @@ impl ResourceBrowserModal {
                 items,
                 warnings: Vec::new(),
                 roots_expanded: true,
-                show_deps: true,
             };
             self.review_step = true;
             return;
@@ -1786,7 +1835,7 @@ impl ResourceBrowserModal {
         ui.add_space(4.0);
         let sort_w = 175.0_f32;
         let label_w = 104.0_f32;
-        let combo_w = (pane_w - sort_w - label_w - 14.0).max(150.0);
+        let combo_w = (pane_w - sort_w - label_w - 14.0).clamp(150.0, 208.0);
         ui.push_id("res_bottom_controls", |ui| {
             ui.allocate_ui_with_layout(vec2(pane_w, 50.0), Layout::top_down(Align::Min), |ui| {
                 ui.horizontal(|ui| {
@@ -1794,25 +1843,25 @@ impl ResourceBrowserModal {
                     match self.active_provider {
                         ProviderTab::Modrinth => {
                             egui::ComboBox::from_id_salt("res_mr_sort")
-                                .selected_text(tr(self.mr_sort.label()))
+                                .selected_text(tr(resource_sort_label(self.mr_sort.label())))
                                 .width(sort_w)
                                 .truncate()
                                 .icon(super::browser_ui::combo_chevron_icon)
                                 .show_ui(ui, |ui| {
                                     for sort in PackSort::ALL {
-                                        ui.selectable_value(&mut self.mr_sort, sort, tr(sort.label()));
+                                        ui.selectable_value(&mut self.mr_sort, sort, tr(resource_sort_label(sort.label())));
                                     }
                                 });
                         }
                         ProviderTab::CurseForge => {
                             egui::ComboBox::from_id_salt("res_cf_sort")
-                                .selected_text(tr(self.cf_sort.label()))
+                                .selected_text(tr(resource_sort_label(self.cf_sort.label())))
                                 .width(sort_w)
                                 .truncate()
                                 .icon(super::browser_ui::combo_chevron_icon)
                                 .show_ui(ui, |ui| {
                                     for sort in FlameSort::ALL {
-                                        ui.selectable_value(&mut self.cf_sort, sort, tr(sort.label()));
+                                        ui.selectable_value(&mut self.cf_sort, sort, tr(resource_sort_label(sort.label())));
                                     }
                                 });
                         }
@@ -1905,23 +1954,10 @@ impl ResourceBrowserModal {
                 }
                 _ => {}
             }
-            if matches!(self.mc_version_catalog, Request::Idle) {
-                self.mc_version_catalog = spawn_request(ctx, tx, move |id| {
-                    let res = MetaClient::default().fetch_index("net.minecraft").map(|index| {
-                        index
-                            .versions
-                            .into_iter()
-                            .map(|v| (v.version, v.kind == "release"))
-                            .collect()
-                    });
-                    super::Event::ResourceBrowser(ResourceBrowserEvent::MinecraftVersions(id, res))
-                });
-            }
+            self.load_mc_version_catalog(ctx, tx);
         }
 
-        if old_filters != self.filters {
-            self.sync_selection_version_index();
-        }
+        self.apply_local_filter_change(&old_filters);
 
         let initial = self.submitted_query.is_none();
         if query_changed
@@ -1969,6 +2005,17 @@ impl ResourceBrowserModal {
         self.installed_ids.contains(&proj.id) || self.installed_ids.contains(&proj.slug)
     }
 
+    fn apply_local_filter_change(&mut self, old: &ResourceBrowserFilters) {
+        if old.release_types != self.filters.release_types {
+            // The version response was constrained by the previous release filters.
+            // Re-selecting the same row must start a fresh request, even after no matches.
+            self.selection = None;
+            self.pending_toggle = None;
+        } else if old != &self.filters {
+            self.sync_selection_version_index();
+        }
+    }
+
     fn project_passes_local_filters(&self, proj: &UnifiedProject) -> bool {
         if self.filters.hide_installed && self.is_project_installed(proj) {
             return false;
@@ -1990,6 +2037,17 @@ impl ResourceBrowserModal {
             }
         }
         true
+    }
+
+    // Row checkboxes choose the first compatible build. The side button uses the combo.
+    fn queue_first_matching_version(&mut self) {
+        let Some(selection) = &self.selection else { return };
+        let Some(versions) = selection.versions.ready() else { return };
+        let Some(index) = versions.iter().position(|v| self.version_matches_filters(v)) else { return };
+        if let Some(selection) = &mut self.selection {
+            selection.version_index = Some(index);
+        }
+        self.toggle_current_selection();
     }
 
     fn handle_project_toggle(
@@ -2014,7 +2072,7 @@ impl ResourceBrowserModal {
             s.project.id == proj.id && s.project.provider == proj.provider && s.versions.ready().is_some()
         });
         if already_selected_with_versions {
-            self.toggle_current_selection();
+            self.queue_first_matching_version();
         } else {
             self.pending_toggle = Some((proj.provider, proj.id.clone()));
             if self.selection.as_ref().is_none_or(|s| s.project.id != proj.id) {
@@ -2109,19 +2167,36 @@ impl ResourceBrowserModal {
                 && super::browser_ui::safe_http_url(version.browser_download_url.as_deref()).is_some()
         });
         let footer_height = if has_manual_download { 62.0 } else { 40.0 };
-        let pane_h = (body_h - footer_height).max(160.0);
-        super::browser_ui::single_pane_frame(
-            ui,
-            "res_change_version_details",
-            dlg_w,
-            pane_h,
-            Margin::same(6),
-            |ui| self.render_details_pane(ui),
-        );
+        let button = egui::Button::new(tr("Filter options")).selected(self.filters_open);
+        if ui.add_sized([94.0, 22.0], button).clicked() {
+            self.filters_open = !self.filters_open;
+        }
+        let pane_h = (body_h - footer_height - 22.0 - ui.spacing().item_spacing.y).max(160.0);
+        ui.horizontal_top(|ui| {
+            let mut details_width = dlg_w;
+            if self.filters_open {
+                self.load_mc_version_catalog(ctx, tx);
+                let previous = self.filters.clone();
+                let filter_width = 198.0;
+                details_width -= filter_width + ui.spacing().item_spacing.x;
+                super::browser_ui::single_pane_frame(
+                    ui, "res_change_version_filters", filter_width, pane_h, Margin::same(6),
+                    |ui| self.render_version_filters(ui),
+                );
+                // Both providers can constrain the returned files on the server.
+                if previous != self.filters && let Some(selection) = &self.selection {
+                    self.select_project(ctx, tx, selection.project.clone());
+                }
+            }
+            super::browser_ui::single_pane_frame(
+                ui, "res_change_version_details", details_width, pane_h, Margin::same(6),
+                |ui| self.render_details_pane(ui),
+            );
+        });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(tr("Version selected:"));
-            let combo_w = (dlg_w - 310.0).max(150.0);
+            let combo_w = (dlg_w - 310.0).clamp(150.0, 208.0);
             self.render_constrained_version_combo(ui, combo_w);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button(tr("Cancel")).clicked() {
@@ -2188,45 +2263,23 @@ impl ResourceBrowserModal {
         action
     }
 
-    fn render_filter_panel(&mut self, ui: &mut Ui) {
+    fn load_mc_version_catalog(&mut self, ctx: &Context, tx: &mpsc::Sender<super::Event>) {
+        if matches!(self.mc_version_catalog, Request::Idle) {
+            self.mc_version_catalog = spawn_request(ctx, tx, move |id| {
+                let res = MetaClient::default().fetch_index("net.minecraft").map(|index| {
+                    index
+                        .versions
+                        .into_iter()
+                        .map(|v| (v.version, v.kind == "release"))
+                        .collect()
+                });
+                super::Event::ResourceBrowser(ResourceBrowserEvent::MinecraftVersions(id, res))
+            });
+        }
+    }
+
+    fn render_version_filters(&mut self, ui: &mut Ui) {
         let is_mr = self.active_provider == ProviderTab::Modrinth;
-
-        // 1. Categories
-        super::widgets::settings_group_box(ui, "Categories", |ui| {
-            let cat_req = match self.active_provider {
-                ProviderTab::Modrinth => &self.mr_categories,
-                ProviderTab::CurseForge => &self.cf_categories,
-            };
-            match cat_req {
-                Request::Idle => {
-                    ui.label(tr("Loading categories…"));
-                }
-                Request::Loading(_) => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(tr("Loading…"));
-                    });
-                }
-                Request::Failed(err) => {
-                    ui.label(err);
-                }
-                Request::Ready(cats) => {
-                    let cats = cats.clone();
-                    let target = if is_mr {
-                        &mut self.filters.categories
-                    } else {
-                        &mut self.filters.cf_categories
-                    };
-                    for (key, name) in cats {
-                        toggle_prism_filter(ui, target, &name, &key);
-                    }
-                }
-            }
-        });
-
-        ui.add_space(4.0);
-
-        // 2. Loaders
         super::widgets::settings_group_box(ui, "Loaders", |ui| {
             for (label, key) in [
                 ("NeoForge", "neoforge"),
@@ -2261,7 +2314,6 @@ impl ResourceBrowserModal {
 
         ui.add_space(4.0);
 
-        // 3. Versions
         super::widgets::settings_group_box(ui, "Versions", |ui| {
             let mut version_choices: Vec<String> = match &self.mc_version_catalog {
                 Request::Ready(list) => list
@@ -2354,6 +2406,64 @@ impl ResourceBrowserModal {
 
         ui.add_space(4.0);
 
+        if self.changing.is_some() {
+            self.render_release_types(ui);
+        }
+    }
+
+    fn render_release_types(&mut self, ui: &mut Ui) {
+        super::widgets::settings_group_box(ui, "Release type", |ui| {
+            for (label, key) in [
+                ("Release", "Release"),
+                ("Beta", "Beta"),
+                ("Alpha", "Alpha"),
+                ("Unknown", "Unknown"),
+            ] {
+                toggle_prism_filter(ui, &mut self.filters.release_types, label, key);
+            }
+        });
+    }
+
+    fn render_filter_panel(&mut self, ui: &mut Ui) {
+        let is_mr = self.active_provider == ProviderTab::Modrinth;
+
+        // 1. Categories
+        super::widgets::settings_group_box(ui, "Categories", |ui| {
+            let cat_req = match self.active_provider {
+                ProviderTab::Modrinth => &self.mr_categories,
+                ProviderTab::CurseForge => &self.cf_categories,
+            };
+            match cat_req {
+                Request::Idle => {
+                    ui.label(tr("Loading categories…"));
+                }
+                Request::Loading(_) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(tr("Loading…"));
+                    });
+                }
+                Request::Failed(err) => {
+                    ui.label(err);
+                }
+                Request::Ready(cats) => {
+                    let cats = cats.clone();
+                    let target = if is_mr {
+                        &mut self.filters.categories
+                    } else {
+                        &mut self.filters.cf_categories
+                    };
+                    for (key, name) in cats {
+                        toggle_prism_filter(ui, target, &name, &key);
+                    }
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+
+        self.render_version_filters(ui);
+
         // 4. Environments (Modrinth only)
         if is_mr {
             super::widgets::settings_group_box(ui, "Environments", |ui| {
@@ -2386,17 +2496,7 @@ impl ResourceBrowserModal {
         }
         ui.add_space(4.0);
 
-        // 6. Release type
-        super::widgets::settings_group_box(ui, "Release type", |ui| {
-            for (label, key) in [
-                ("Release", "Release"),
-                ("Beta", "Beta"),
-                ("Alpha", "Alpha"),
-                ("Unknown", "Unknown"),
-            ] {
-                toggle_prism_filter(ui, &mut self.filters.release_types, label, key);
-            }
-        });
+        self.render_release_types(ui);
 
         // 7. Advanced exclusions (Modrinth disclosures)
         if is_mr {
@@ -2496,11 +2596,7 @@ impl ResourceBrowserModal {
                 ui.add_space(4.0);
                 ui.label(tr("External links:"));
                 for (label, url) in ext_links {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.label(format!("- {}: ", tr(label)));
-                        ui.hyperlink_to(url, url);
-                    });
+                    ui.hyperlink_to(egui::RichText::new(tr(label)).underline(), url);
                 }
             }
             ui.separator();
@@ -2625,16 +2721,16 @@ impl ResourceBrowserModal {
                     .truncate()
                     .icon(super::browser_ui::combo_chevron_icon)
                     .show_ui(ui, |ui| {
+                        ui.set_max_width(combo_w);
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                         for &idx in &filtered_indices {
                             let v = &vs[idx];
                             let is_inst = changing_id.as_deref() == Some(v.id.as_str())
                                 || (changing_sha512.is_some() && v.sha512 == changing_sha512);
                             let is_sel = queued_ver_id.as_deref() == Some(v.id.as_str());
-                            ui.selectable_value(
-                                &mut sel.version_index,
-                                Some(idx),
-                                v.display_label(is_inst, is_sel),
-                            );
+                            let label = v.display_label(is_inst, is_sel);
+                            ui.selectable_value(&mut sel.version_index, Some(idx), &label)
+                                .on_hover_text(label);
                         }
                     });
                 if sel.version_index != prev_idx
@@ -2663,6 +2759,12 @@ impl ResourceBrowserModal {
         Some((&sel.project, ver))
     }
 
+    #[cfg(test)]
+    pub(in crate::ui) fn review_checks(&self) -> Vec<bool> {
+        let ReviewModalState::Confirming { items, .. } = &self.review_state else { return Vec::new() };
+        items.iter().map(|i| i.download.enabled).collect()
+    }
+
     fn show_review_modal(
         &mut self,
         ctx: &Context,
@@ -2673,7 +2775,6 @@ impl ResourceBrowserModal {
             mut items,
             warnings,
             mut roots_expanded,
-            mut show_deps,
         } = std::mem::take(&mut self.review_state)
         else {
             return;
@@ -2742,18 +2843,23 @@ impl ResourceBrowserModal {
                         .max_height(tree_h)
                         .show(ui, |ui| {
                             let root_arrow = if roots_expanded { "▼" } else { "▶" };
-                            if ui
-                                .selectable_label(false, RichText::new(format!("{root_arrow} Resources")).strong())
-                                .clicked()
-                            {
-                                roots_expanded = !roots_expanded;
-                            }
+                            ui.horizontal(|ui| {
+                                if ui.small_button(root_arrow).clicked() {
+                                    roots_expanded = !roots_expanded;
+                                }
+                                let mut checked = items.iter().all(|item| item.download.enabled);
+                                let mixed = !checked && items.iter().any(|item| item.download.enabled);
+                                let root = egui::Checkbox::new(&mut checked, RichText::new(tr("Resources")).strong())
+                                    .indeterminate(mixed);
+                                if ui.add(root).changed() {
+                                    for item in &mut items {
+                                        item.download.enabled = checked;
+                                    }
+                                }
+                            });
                             if roots_expanded {
                                 ui.indent("review_tree_root", |ui| {
                                     for (idx, item) in items.iter_mut().enumerate() {
-                                        if !item.required_by.is_empty() && !show_deps {
-                                            continue;
-                                        }
                                         ui.push_id(idx, |ui| {
                                             ui.horizontal(|ui| {
                                                 let arrow = if item.expanded { "▼" } else { "▶" };
@@ -2795,10 +2901,10 @@ impl ResourceBrowserModal {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if has_deps && ui.button(tr("Toggle Dependencies")).clicked() {
-                    show_deps = !show_deps;
+                    let enable = items.iter().any(|i| !i.required_by.is_empty() && !i.download.enabled);
                     for item in &mut items {
                         if !item.required_by.is_empty() {
-                            item.download.enabled = show_deps;
+                            item.download.enabled = enable;
                         }
                     }
                 }
@@ -2859,7 +2965,6 @@ impl ResourceBrowserModal {
             items,
             warnings,
             roots_expanded,
-            show_deps,
         };
     }
 }
@@ -2901,6 +3006,13 @@ impl ResourceBrowserFilters {
             || self.side != other.side
             || self.exclude_disclosures != other.exclude_disclosures
             || self.open_source != other.open_source
+    }
+}
+
+fn resource_sort_label(label: &str) -> &str {
+    match label {
+        "Sort by Total Downloads" => "Sort by Downloads",
+        _ => label,
     }
 }
 
@@ -3100,9 +3212,13 @@ impl ResourceUpdateDialog {
                 "",
             )
             .with_segments(segments)
-            .with_checkbox("Disable unavailable mods")
             .with_buttons([MessageButton::ok(), MessageButton::cancel()])
             .with_default("ok");
+            let spec = if report.unavailable_paths.is_empty() {
+                spec
+            } else {
+                spec.with_checkbox("Disable unavailable mods")
+            };
             match show_embedded_message_modal_with_enabled(
                 ctx,
                 artwork,
@@ -3113,7 +3229,7 @@ impl ResourceUpdateDialog {
             ) {
                 MessageBoxResult::Pending => return UpdateDialogAction::KeepOpen,
                 MessageBoxResult::Triggered("ok") => {
-                    self.disable_unavailable = self.failed_msg_state.checked;
+                    self.disable_unavailable = !report.unavailable_paths.is_empty() && self.failed_msg_state.checked;
                     self.failed_ack = true;
                     if report.updates.is_empty() {
                         return if self.disable_unavailable {
@@ -3941,7 +4057,8 @@ fn check_updates_blocking(
     .expect("non-cancelled update check")
 }
 
-fn discover_resource_metadata(
+pub(in crate::ui) fn discover_resource_metadata(
+    try_modrinth: bool,
     kind: ResourceKind,
     folder: &Path,
     entries: &[ResourceEntry],
@@ -3975,7 +4092,7 @@ fn discover_resource_metadata(
     let unique: Vec<_> = hashes.values().map(|(hash, _)| hash.clone())
         .collect::<BTreeSet<_>>().into_iter().collect();
     let mut versions = HashMap::new();
-    for batch in unique.chunks(100) {
+    for batch in unique.chunks(100).filter(|_| try_modrinth) {
         if cancelled.load(Ordering::Relaxed) {
             return None;
         }
@@ -4097,9 +4214,6 @@ fn check_updates_blocking_with_progress(
     }
     let fallback_cancel = AtomicBool::new(false);
     let cancel_flag = progress.map_or(&fallback_cancel, |p| p.cancelled_flag());
-    let discovered = discover_resource_metadata(kind, target_folder, candidates, flame_client, progress.map(Arc::as_ref), cancel_flag);
-    let candidates = discovered.as_deref().unwrap_or(candidates);
-
     let mut report = ResourceUpdateReport {
         checked_count: candidates.len(),
         first_checked_name: candidates.first().map(|c| c.name.clone()),
@@ -4107,6 +4221,7 @@ fn check_updates_blocking_with_progress(
         kind,
         updates: Vec::new(),
         failed_checks: Vec::new(),
+        unavailable_paths: Vec::new(),
         skipped_no_metadata: Vec::new(),
         warnings: Vec::new(),
     };
@@ -4348,6 +4463,15 @@ fn check_updates_blocking_with_progress(
                             .find(|(k, _)| k.eq_ignore_ascii_case(&old_hash))
                             .map(|(_, v)| v)
                     }) else {
+                        let reason = if kind.is_mod_like() {
+                            "No valid version found for this resource. It's probably unavailable for the current game version / mod loader."
+                        } else {
+                            "No valid version found for this resource. It's probably unavailable for the current game version."
+                        };
+                        report.failed_checks.push((entry.name.clone(), reason.into(), None));
+                        if entry.enabled {
+                            report.unavailable_paths.push(entry.path.clone());
+                        }
                         continue;
                     };
                     if !channel.matches(&latest.version_type) {
@@ -4757,7 +4881,7 @@ mod resource_browser_tests {
                 write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
             }
         });
-        discover_resource_metadata(kind, folder, &entries, Some(&client), None, &cancel).context("Metadata lookup")?;
+        discover_resource_metadata(true, kind, folder, &entries, Some(&client), None, &cancel).context("Metadata lookup")?;
         server.join().unwrap();
         let indexed = crate::instances::resources::scan_resources_cached(folder, kind, None, None, None)?.entries;
         let modrinth = indexed.iter().find(|entry| entry.path == modrinth_path).and_then(|entry| entry.meta.as_ref()).context("Modrinth metadata")?;
@@ -4791,7 +4915,7 @@ mod resource_browser_tests {
             &mut fs::File::create(&legacy_path)?)?;
         fs::write(&local_path, b"Unmatched Prism fixture")?;
         let scan = || crate::instances::resources::scan_resources(folder, ResourceKind::Mods);
-        discover_resource_metadata(ResourceKind::Mods, folder, &scan()?, Some(&client), None, &cancelled)
+        discover_resource_metadata(true, ResourceKind::Mods, folder, &scan()?, Some(&client), None, &cancelled)
             .context("Resource identification cancelled")?;
         let entries = scan()?;
         let find = |path: &Path| entries.iter().find(|entry| entry.path == path).context("Missing resource row");
@@ -4811,6 +4935,7 @@ mod resource_browser_tests {
         let temp = tempfile::tempdir().unwrap();
         let locked_entry = ResourceEntry {
             hard_linked: false,
+            mod_loader: String::new(),
             path: temp.path().join("sodium.jar"),
             file_name: "sodium.jar".into(),
             internal_id: "sodium".into(),
@@ -4852,6 +4977,7 @@ mod resource_browser_tests {
         };
         let manual_entry = ResourceEntry {
             hard_linked: false,
+            mod_loader: String::new(),
             path: temp.path().join("manual.jar"),
             file_name: "manual.jar".into(),
             internal_id: "manual".into(),
@@ -5542,6 +5668,142 @@ mod resource_browser_tests {
     }
 
     #[test]
+    fn change_version_filters_keep_selection_when_escaping_version_popup() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let mut artwork = super::super::Artwork::new(&ctx);
+        let (tx, _rx) = mpsc::channel();
+        let mut b = ResourceBrowserModal::new_download(
+            ResourceKind::Mods, root.path().join("mods"), "1.21.1".into(), vec!["fabric".into()],
+            HashSet::new(), false, None,
+        );
+        let sample = test_modrinth_selected("sodium", "Sodium", "test.jar", String::new(), &[], PathBuf::new());
+        b.changing = Some(ChangingResource {
+            old_path: root.path().join("sodium.jar"), name: "Sodium".into(), slug: "sodium".into(),
+            provider: ProviderTab::Modrinth, project_id: "sodium".into(), installed_version_id: None,
+            installed_sha512: None, enabled: true,
+        });
+        b.selection = Some(ActiveSelection {
+            project: sample.project, details: Request::Idle,
+            versions: Request::Ready(vec![sample.version]), version_index: Some(0),
+        });
+        b.mc_version_catalog = Request::Ready(vec![("1.21.1".into(), true), ("24w42a".into(), false)]);
+        b.filters.mc_versions = vec!["1.21.1".into(), "24w42a".into()];
+        let mut frame = |events| {
+            ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1140.0, 830.0))),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                assert!(matches!(b.show(ctx, &tx, &mut artwork, root.path(), false), BrowserAction::KeepOpen));
+            })
+        };
+        frame(vec![]);
+        let mut out = frame(vec![]);
+        for label in ["Filter options", "Show all versions", "1.21.1, 24w42a"] {
+            let pos = test_find_text_rect(&out, label).unwrap_or_else(|| panic!("missing {label}")).center();
+            for pressed in [true, false] {
+                frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            out = frame(vec![]);
+        }
+        assert!(test_find_text_rect(&out, "24w42a").is_some());
+        assert!(ctx.memory(|m| m.any_popup_open()));
+        frame(vec![egui::Event::Key {
+            key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(!ctx.memory(|m| m.any_popup_open()));
+        assert!(b.filters_open && b.show_all_mc_versions);
+        assert_eq!(b.filters.mc_versions, ["1.21.1", "24w42a"]);
+        assert_eq!(b.current_selected_version().unwrap().1.id, "ver-sodium");
+    }
+
+    #[test]
+    fn resource_pages_restore_projects_filters_details_and_versions() {
+        let ctx = Context::default();
+        let (tx, _rx) = mpsc::channel();
+        let mut b = ResourceBrowserModal::new_download(ResourceKind::Mods, PathBuf::new(),
+            "1.21.1".into(), vec!["fabric".into()], HashSet::new(), false, None);
+        let sample = test_modrinth_selected("sodium", "Sodium", "test.jar", String::new(), &[], PathBuf::new());
+        let project = sample.project;
+        let latest = sample.version;
+        let mut older = latest.clone();
+        older.id = "0.8.14".into();
+        older.name = "Sodium 0.8.14".into();
+        older.version_number = "internal-build".into();
+        assert_eq!(older.display_label(false, false), "Sodium 0.8.14 [Release]");
+        assert_eq!(resource_sort_label(PackSort::Downloads.label()), "Sort by Downloads");
+        assert_eq!(resource_sort_label(FlameSort::Downloads.label()), "Sort by Downloads");
+        b.search_query = "sodium".into();
+        b.submitted_query = Some(b.search_query.clone());
+        b.projects.push(project.clone());
+        b.filters_open = true;
+        b.filters.hide_installed = true;
+        b.filters.mc_versions.push("1.21.2".into());
+        b.selection = Some(ActiveSelection {
+            project: project.clone(), details: Request::Loading(417),
+            versions: Request::Ready(vec![latest.clone(), older.clone()]), version_index: Some(1),
+        });
+        b.switch_provider(ProviderTab::CurseForge);
+        assert!(b.projects.is_empty() && b.selection.is_none());
+        assert!(!b.filters_open && !b.filters.hide_installed);
+        assert_eq!(b.search_query, "sodium");
+        let details = UnifiedDetails {
+            title: "Sodium".into(), body: "Renderer".into(), authors: vec![], website_url: None,
+            wiki_url: None, issues_url: None, source_url: None, discord_url: None, donations: vec![], archived: false,
+        };
+        b.receive(ResourceBrowserEvent::Details(417, ProviderTab::Modrinth, "sodium".into(), Ok(details)), &ctx, &tx);
+        assert_eq!(b.active_provider, ProviderTab::CurseForge);
+        assert!(b.selection.is_none());
+        b.switch_provider(ProviderTab::Modrinth);
+        assert_eq!(b.projects[0].id, "sodium");
+        assert_eq!(b.selection.as_ref().unwrap().details.ready().unwrap().body, "Renderer");
+        assert_eq!(b.current_selected_version().unwrap().1.id, older.id);
+        assert!(b.filters_open && b.filters.hide_installed);
+        assert_eq!(b.filters.mc_versions.len(), 2);
+        b.toggle_current_selection();
+        assert_eq!(b.selected_downloads[0].version.id, older.id);
+        b.toggle_current_selection();
+        b.handle_project_toggle(&ctx, &tx, project.clone());
+        assert_eq!(b.selected_downloads[0].version.id, latest.id);
+        b.switch_provider(ProviderTab::CurseForge);
+        b.switch_provider(ProviderTab::Modrinth);
+        assert_eq!(b.selected_downloads[0].version.id, latest.id);
+        b.handle_project_toggle(&ctx, &tx, project);
+        assert!(b.selected_downloads.is_empty());
+    }
+
+    #[test]
+    fn release_filters_reset_stale_selection_and_recover_after_no_matches() {
+        let ctx = Context::default();
+        let (tx, _rx) = mpsc::channel();
+        let mut b = ResourceBrowserModal::new_download(ResourceKind::Mods, PathBuf::new(),
+            "1.21.1".into(), vec!["fabric".into()], HashSet::new(), false, None);
+        let sample = test_modrinth_selected("sodium", "Sodium", "test.jar", String::new(), &[], PathBuf::new());
+        let versions = ["Release", "Beta", "Alpha"].map(|kind| UnifiedVersion {
+            version_type: kind.into(), id: kind.into(), ..sample.version.clone()
+        });
+        for (request, kind) in ["Release", "Beta", "Unknown", "Alpha", "Unknown", ""].into_iter().enumerate() {
+            let old = b.filters.clone();
+            b.filters.release_types = if kind.is_empty() { Vec::new() } else { vec![kind.into()] };
+            b.apply_local_filter_change(&old);
+            assert!(b.selection.is_none() && b.pending_toggle.is_none());
+            b.selection = Some(ActiveSelection {
+                project: sample.project.clone(), details: Request::Idle,
+                versions: Request::Loading(request as u64), version_index: None,
+            });
+            b.receive(ResourceBrowserEvent::Versions(request as u64, ProviderTab::Modrinth,
+                "sodium".into(), Ok(versions.to_vec())), &ctx, &tx);
+            let expected = match kind { "Unknown" => None, "" => Some("Release"), _ => Some(kind) };
+            assert_eq!(b.current_selected_version().map(|(_, v)| v.id.as_str()), expected);
+        }
+    }
+
+    #[test]
     fn stale_search_response_does_not_overwrite_newer_search_projects() {
         let root = tempfile::tempdir().unwrap();
         let ctx = Context::default();
@@ -6009,6 +6271,7 @@ mod resource_browser_tests {
         let temp = tempfile::tempdir().unwrap();
         let make_entry = |name: &str, provider: &str, pid: &str, vid: &str, loaders: Vec<&str>, hash: &str| ResourceEntry {
             hard_linked: false,
+            mod_loader: String::new(),
             path: temp.path().join(format!("{name}.jar")),
             file_name: format!("{name}.jar"),
             internal_id: name.into(),
@@ -6250,7 +6513,7 @@ mod resource_browser_tests {
 
         for (safe_label, expected_url) in [
             ("Safe Kofi", "https://ko-fi.com/safe"),
-            ("https://example.com/safe-repo", "https://example.com/safe-repo"),
+            ("Source code", "https://example.com/safe-repo"),
         ] {
             let safe_pos = find_glyph_center(safe_label)
                 .unwrap_or_else(|| panic!("missing safe label {safe_label}"));
@@ -6955,7 +7218,8 @@ mod resource_browser_tests {
         let _env = crate::build_config::EnvVarGuard::set("PRISM_MODRINTH_API_URL", &api_url);
         let server = thread::spawn(move || {
             use std::io::{ErrorKind, Read};
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut requests = 0;
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
             while std::time::Instant::now() < deadline {
                 let (mut stream, _) = match listener.accept() {
                     Ok(connection) => connection,
@@ -6988,6 +7252,14 @@ mod resource_browser_tests {
                     && serde_json::from_slice::<serde_json::Value>(&body).is_ok_and(|value| {
                         value["hashes"] == serde_json::json!([expected_hash_on_server])
                     });
+                if is_target && requests > 0 {
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+                    requests += 1;
+                    if requests == 6 {
+                        return;
+                    }
+                    continue;
+                }
                 let response = if is_target {
                     "HTTP/1.1 500 Internal Server Error"
                 } else {
@@ -6996,15 +7268,16 @@ mod resource_browser_tests {
                 let sent = write!(stream, "{response}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 if is_target {
                     sent.unwrap();
-                    return;
+                    requests += 1;
                 }
             }
-            panic!("The update check never reached the mock Modrinth server");
+            panic!("Only received {requests} checks on the mock Modrinth server");
         });
 
         let temp = tempfile::tempdir().unwrap();
         let entry = ResourceEntry {
             hard_linked: false,
+            mod_loader: String::new(),
             path: temp.path().join("sodium.jar"),
             file_name: "sodium.jar".into(),
             internal_id: "sodium".into(),
@@ -7095,6 +7368,27 @@ mod resource_browser_tests {
             _ => panic!("expected Completed event"),
         }
 
+        // A valid response with no matching hash is different from a transport error.
+        for (channel, dependencies) in [
+            (UpdateChannel::default(), false),
+            (UpdateChannel::ReleasesOnly, false),
+            (UpdateChannel::ReleasesAndBetas, false),
+            (UpdateChannel::AllReleases, false),
+            (UpdateChannel::AllReleases, true),
+        ] {
+            let report = check_updates_blocking(ResourceKind::Mods, temp.path(),
+                std::slice::from_ref(&entry), std::slice::from_ref(&entry), true, "1.21.1",
+                &["fabric".into()], channel, dependencies, None);
+            assert!(report.updates.is_empty());
+            assert_eq!(report.failed_checks.len(), 1);
+            assert_eq!(report.failed_checks[0].0, "Sodium");
+            assert!(report.failed_checks[0].1.starts_with("No valid version found"));
+            assert_eq!(report.unavailable_paths, [entry.path.clone()]);
+            if dependencies {
+                check_unavailable_cancel(&ctx, &tx, temp.path(), report);
+            }
+        }
+
         // Pre-aborted check returns Cancelled(8) without hitting server or producing false modal.
         let aborted_progress = TaskProgress::noop();
         aborted_progress.abort();
@@ -7121,6 +7415,36 @@ mod resource_browser_tests {
         ));
 
         server.join().unwrap();
+    }
+
+    fn check_unavailable_cancel(ctx: &Context, tx: &mpsc::Sender<super::super::Event>, root: &Path, report: ResourceUpdateReport) {
+        let mut art = super::super::Artwork::new(ctx);
+        let mut dlg = ResourceUpdateDialog::from_report(report);
+        let mut frame = |dlg: &mut ResourceUpdateDialog, events| {
+            let mut action = UpdateDialogAction::KeepOpen;
+            let out = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(950.0, 720.0))),
+                events, ..Default::default()
+            }, |ctx| action = dlg.show_with_enabled(ctx, &mut art, root, tx, None, true));
+            (out, action)
+        };
+        let _ = frame(&mut dlg, vec![]);
+        for label in ["Disable unavailable mods", "Disable unavailable mods", "Cancel"] {
+            let (out, _) = frame(&mut dlg, vec![]);
+            let pos = test_find_text_rect(&out, label).unwrap().center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            };
+            let previous = dlg.failed_msg_state.checked;
+            let _ = frame(&mut dlg, vec![egui::Event::PointerMoved(pos), button(true)]);
+            let (_, action) = frame(&mut dlg, vec![button(false)]);
+            if label == "Cancel" {
+                assert!(matches!(action, UpdateDialogAction::Closed));
+                assert!(!dlg.disable_unavailable);
+            } else {
+                assert_ne!(dlg.failed_msg_state.checked, previous);
+            }
+        }
     }
 
     #[test]

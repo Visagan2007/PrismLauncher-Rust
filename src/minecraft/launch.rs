@@ -639,9 +639,37 @@ pub(crate) fn launch_with_progress(
         if !cancelled.load(std::sync::atomic::Ordering::Acquire) {
             notify(format!("Launch failed: {redacted}"));
         }
-        anyhow::anyhow!(redacted)
+        if error.is::<MissingJava>() {
+            MissingJava(redacted).into()
+        } else {
+            anyhow::anyhow!(redacted)
+        }
     })
 }
+
+#[derive(Debug)]
+pub(crate) struct MissingJava(String);
+
+impl MissingJava {
+    pub(crate) fn new(settings: &LaunchSettings) -> Self {
+        let advice = if settings.instance_java_override {
+            "Please fix the Java path override in the instance's settings or disable it."
+        } else {
+            "Please set up Java in the settings."
+        };
+        let path = settings.java.trim();
+        let path = if path.is_empty() { DEFAULT_JAVA_EXECUTABLE } else { path };
+        Self(format!("The Java binary \"{path}\" couldn't be found. {advice}\nJava path is not valid."))
+    }
+}
+
+impl std::fmt::Display for MissingJava {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MissingJava {}
 
 pub(super) struct LaunchRequest<'a> {
     pub(super) root: &'a Path,
@@ -827,6 +855,7 @@ pub(super) fn launch_with_java_discovery(
                 {
                     configured_path.to_owned()
                 }
+                Err(error) if is_missing_executable(&error) => return Err(MissingJava::new(settings).into()),
                 Err(error) => return Err(error),
             };
             let LaunchJava {
@@ -863,7 +892,12 @@ pub(super) fn launch_with_java_discovery(
                     )
                 },
                 |java, required, cancelled| {
-                    let runtime = inspect_java(java, required, cancelled, Some(&root.join("cache/java")))?;
+                    let runtime = match inspect_java(java, required, cancelled, Some(&root.join("cache/java"))) {
+                        Err(error) if java == configured_java && is_missing_executable(&error) => {
+                            return Err(MissingJava::new(settings).into());
+                        }
+                        other => other?,
+                    };
                     if legacy_applet || online_fixes {
                         legacy_applet::ensure_host_arch(&runtime.platform.arch, runtime.bits)?;
                     }
@@ -1620,6 +1654,10 @@ pub(super) fn discord_detection_jvm_arg(
 }
 
 pub(crate) const DEFAULT_JAVA_EXECUTABLE: &str = if cfg!(windows) { "javaw" } else { "java" };
+
+fn is_missing_executable(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
 
 fn java_executable(configured: &str) -> Result<PathBuf> {
     java_executable_with_path(configured, std::env::var_os("PATH").as_deref())

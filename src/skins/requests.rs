@@ -541,7 +541,7 @@ pub(crate) fn lookup_player_skin_with_clients_and_progress(
     ensure!(
         trimmed
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'!'))
             && trimmed.len() <= 24,
         "Invalid Minecraft username: {trimmed}"
     );
@@ -1072,6 +1072,26 @@ mod tests {
         }
         let (legacy_skin, _) = legacy_player_texture("jeb_", false)?.context("Legacy skin was not returned")?;
         decode_skin_bytes(&legacy_skin)?;
+        Ok(())
+    }
+
+    #[test]
+    fn lookup_player_skin_reports_missing_user_through_service() -> Result<()> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let base = format!("http://{}/lookup/", listener.local_addr()?);
+        let service = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let line = read_req_line(&mut stream);
+            write_bytes_response(&mut stream, "404 Not Found", "", "application/json", b"{}");
+            line
+        });
+        let client = crate::system::http::direct_test_client(std::time::Duration::from_secs(3));
+        let result = lookup_player_skin_with_clients_and_progress(
+            &client, &client, &base, &base, "AuditBadName!", None, None,
+        );
+        let err = result.err().expect("missing user");
+        assert!(err.to_string().starts_with("Unable to find Minecraft user"), "{err:#}");
+        assert!(service.join().unwrap().starts_with("GET /lookup/AuditBadName! "));
         Ok(())
     }
 

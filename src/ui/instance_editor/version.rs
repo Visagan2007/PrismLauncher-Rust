@@ -164,12 +164,8 @@ impl VersionPageState {
         modal.loading = false;
         match result {
             Ok(entries) => {
-                modal.selected_version = entries
-                    .iter()
-                    .find(|v| v.recommended)
-                    .or_else(|| entries.first())
-                    .map(|v| v.version.clone())
-                    .unwrap_or_default();
+                // The active instance supplies the installed version at render time.
+                modal.selected_version.clear();
                 modal.versions = entries;
                 modal.error = None;
             }
@@ -249,10 +245,45 @@ pub(in crate::ui) struct InstallLoaderModal {
     conflict: Option<LoaderConflictState>,
 }
 
+impl InstallLoaderModal {
+    fn visible_versions(&mut self, installed: &str, search_changed: bool) -> Vec<usize> {
+        let visible = widgets::filter_loader_versions(&self.versions, &self.filter);
+        if search_changed || !visible.iter().any(|&i| self.versions[i].version == self.selected_version) {
+            let initial = visible.iter().copied()
+                .find(|&i| self.versions[i].version == installed)
+                .or_else(|| visible.iter().copied().find(|&i| self.versions[i].recommended));
+            let selected = if self.filter.trim().is_empty() { initial } else { None };
+            self.selected_version = selected.or_else(|| visible.first().copied())
+                .map(|i| self.versions[i].version.clone()).unwrap_or_default();
+        }
+        visible
+    }
+
+    fn can_install(&self) -> bool {
+        !self.loading && self.error.is_none() && !self.selected_version.is_empty()
+            && contains_ignore_ascii_case(&self.selected_version, &self.filter.trim().to_ascii_lowercase())
+            && self.versions.iter().any(|entry| entry.version == self.selected_version)
+    }
+}
+
 pub(in crate::ui) struct NewComponentModal {
     name: String,
     uid: String,
     focus: bool,
+}
+
+impl NewComponentModal {
+    fn suggestion(&self) -> String {
+        let slug: String = self.name.to_lowercase().chars().filter(char::is_ascii_lowercase).collect();
+        if slug.is_empty() { String::new() } else { format!("org.multimc.custom.{slug}") }
+    }
+
+    fn candidate(&self, existing: &[ProfileComponent]) -> Option<String> {
+        let uid = if self.uid.is_empty() { self.suggestion() } else { self.uid.trim().to_owned() };
+        (!self.name.trim().is_empty()
+            && crate::instances::is_instance_id(&uid)
+            && !existing.iter().any(|component| component.uid == uid)).then_some(uid)
+    }
 }
 
 fn component_info_frame(comp: &ProfileComponent) -> widgets::InfoFrameContent {
@@ -1107,45 +1138,8 @@ impl Launcher {
                 self.flash = "Reloading instance components…".into();
             }
             Some(VersionAction::DownloadAll) => {
-                if !self.accounts.iter().any(Account::owns_minecraft) {
-                    self.show_error_box(
-                        "Error",
-                        MessageBoxIcon::Critical,
-                        "Cannot download Minecraft or update instances unless you have at least one account added.\nPlease add a Microsoft account.",
-                    );
-                    return;
-                }
-                if can_download && self.instance_downloads.insert(instance.id.clone()) {
-                    self.flash = "Downloading instance files…".into();
-                    let progress = self.begin_active_progress(
-                        ui.ctx(),
-                        "Please wait...",
-                        format!("Downloading files for {}...", instance.name),
-                    );
-                    progress.set_abortable(true, true);
-                    self.active_download_all_instance = Some(instance.id.clone());
-                    let cancel = progress.cancelled_arc();
-                    let workers = self.preferences.concurrent_downloads as usize;
-                    let (root, inst, tx, ctx) = (
-                        self.store.root.clone(),
-                        instance.clone(),
-                        self.tx.clone(),
-                        ui.ctx().clone(),
-                    );
-                    thread::spawn(move || {
-                        let result = super::run_guarded(|| {
-                            minecraft::download_instance_files_with_progress(
-                                &root,
-                                &inst,
-                                &cancel,
-                                workers,
-                                |_| {},
-                                Some(&progress),
-                            )
-                        });
-                        let _ = tx.send(Event::DownloadAllFinished(inst.id, result));
-                        ctx.request_repaint();
-                    });
+                if can_download {
+                    self.begin_instance_file_download(ui.ctx(), instance, false);
                 }
             }
             None => {}
@@ -1318,11 +1312,6 @@ impl Launcher {
         }
 
         if let Some(mut modal_state) = self.editor_page_state.version_page.add_empty.take() {
-            let existing_uids: Vec<String> = comps.iter().map(|c| c.uid.clone()).collect();
-            let uid_trimmed = modal_state.uid.trim().to_owned();
-            let valid = !uid_trimmed.is_empty()
-                && !existing_uids.iter().any(|u| u == &uid_trimmed)
-                && crate::instances::components::is_local_agent_uid(&format!("custom.agent.{uid_trimmed}"));
             let modal_id = Id::new("new_empty_component_dialog");
             let modal = widgets::show_modal_with_enabled(
                 ctx,
@@ -1338,37 +1327,32 @@ impl Launcher {
                 ui.set_width(360.0);
                 ui.heading(tr("Add Empty Component"));
                 ui.separator();
-                let name_resp = ui.add(
-                    egui::TextEdit::singleline(&mut modal_state.name)
-                        .hint_text(tr("Name"))
-                        .desired_width(340.0),
-                );
-                if parent_enabled && modal_state.focus && !ui.is_sizing_pass() {
-                    name_resp.request_focus();
-                    modal_state.focus = false;
-                }
-                ui.add_space(4.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut modal_state.uid)
-                        .hint_text(tr("uid"))
-                        .desired_width(340.0),
-                );
-                if !modal_state.uid.trim().is_empty() && !valid {
-                    ui.colored_label(
-                        ui.visuals().error_fg_color,
-                        "Enter a unique valid component UID.",
-                    );
-                }
+                let mut enter = false;
+                egui::Grid::new("component_fields").num_columns(2).show(ui, |ui| {
+                    ui.label(tr("Name"));
+                    let name = ui.add(egui::TextEdit::singleline(&mut modal_state.name).desired_width(300.0));
+                    if parent_enabled && modal_state.focus && !ui.is_sizing_pass() {
+                        name.request_focus();
+                        modal_state.focus = false;
+                    }
+                    enter |= pressed_enter(ui, &name);
+                    ui.end_row();
+                    ui.label(tr("uid"));
+                    let suggested = modal_state.suggestion();
+                    let uid = ui.add(egui::TextEdit::singleline(&mut modal_state.uid)
+                        .hint_text(suggested).desired_width(300.0));
+                    enter |= pressed_enter(ui, &uid);
+                    ui.end_row();
+                });
+                let valid = modal_state.candidate(comps).is_some();
                 widgets::dialog_buttons(ui, |ui| {
-                    let ok = ui.add_enabled(valid, egui::Button::new(tr("OK"))).clicked();
                     let cancel = ui.button(tr("Cancel")).clicked();
-                    (ok, cancel)
+                    let ok = ui.add_enabled(valid, egui::Button::new(tr("OK"))).clicked();
+                    (ok || (valid && parent_enabled && enter), cancel)
                 })
             });
-            if modal.inner.0 && valid {
-                match self
-                    .store
-                    .add_empty_component(instance, &modal_state.uid, &modal_state.name)
+            if modal.inner.0 && let Some(uid) = modal_state.candidate(comps) {
+                match self.store.add_empty_component(instance, &uid, &modal_state.name)
                 {
                     Ok(()) => {
                         self.editor_page_state.version_page.invalidate();
@@ -1584,92 +1568,82 @@ impl Launcher {
                 if !parent_enabled || has_conflict {
                     ui.disable();
                 }
-                ui.set_width(480.0);
-                ui.heading(tr("Install Mod Loader"));
+                let installed = comps.iter()
+                    .find(|c| Some(c.uid.as_str()) == modal_state.choice.uid())
+                    .map_or("", |c| c.version.as_str());
+                let scroll = modal_state.selected_version.is_empty();
+                let visible = modal_state.visible_versions(installed, false);
+                ui.set_width(520.0);
+                ui.heading(tr("Install Loader"));
                 ui.separator();
-                ui.horizontal_wrapped(|ui| {
-                    for choice in ModLoaderChoice::INSTALLABLE {
-                        if ui
-                            .selectable_label(modal_state.choice == choice, choice.name())
-                            .clicked()
-                            && modal_state.choice != choice
-                        {
-                            next_choice = Some(choice);
-                        }
-                    }
-                });
-                ui.add_space(4.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut modal_state.filter)
-                        .hint_text(tr("Search loader versions"))
-                        .desired_width(460.0),
-                );
-                ui.add_space(4.0);
-                if modal_state.loading {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(tr("Loading compatible versions…"));
-                    });
-                } else if let Some(err) = &modal_state.error {
-                    ui.colored_label(ui.visuals().error_fg_color, err);
-                } else {
-                    let q = modal_state.filter.to_ascii_lowercase();
-                    let (highlight_bg, highlight_fg) = Self::prism_highlight_colors(ui.visuals());
-                    egui::ScrollArea::vertical()
-                        .max_height(240.0)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            for info in &modal_state.versions {
-                                if !q.is_empty() && !contains_ignore_ascii_case(&info.version, &q) {
-                                    continue;
+                ui.horizontal_top(|ui| {
+                    egui::Frame::new().fill(ui.visuals().extreme_bg_color)
+                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                        .inner_margin(2.0).show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(98.0);
+                                ui.set_min_height(271.0);
+                                for choice in ModLoaderChoice::INSTALLABLE {
+                                    let selected = modal_state.choice == choice;
+                                    let row = egui::SelectableLabel::new(selected, choice.name());
+                                    if ui.add_sized([98.0, 28.0], row).clicked() && !selected {
+                                        next_choice = Some(choice);
+                                    }
                                 }
-                                let is_sel = modal_state.selected_version == info.version;
-                                let (r, resp) = ui.allocate_exact_size(
-                                    vec2(ui.available_width(), 22.0),
-                                    Sense::click(),
-                                );
-                                if is_sel {
-                                    ui.painter().rect_filled(r, 0.0, highlight_bg);
-                                } else if resp.hovered() {
-                                    ui.painter().rect_filled(
-                                        r,
-                                        0.0,
-                                        ui.visuals().widgets.hovered.bg_fill,
-                                    );
-                                }
-                                let col = if is_sel {
-                                    highlight_fg
-                                } else {
-                                    ui.visuals().text_color()
-                                };
-                                let label = if info.recommended {
-                                    format!("{} (Recommended)", info.version)
-                                } else {
-                                    info.version.clone()
-                                };
-                                ui.painter().text(
-                                    pos2(r.left() + 8.0, r.center().y),
-                                    Align2::LEFT_CENTER,
-                                    label,
-                                    FontId::proportional(12.0),
-                                    col,
-                                );
-                                if resp.clicked() {
-                                    modal_state.selected_version.clone_from(&info.version);
-                                }
-                                if resp.double_clicked() {
-                                    modal_state.selected_version.clone_from(&info.version);
-                                    confirm_install = true;
-                                }
-                            }
+                            });
                         });
-                }
-                let can_ok = !modal_state.loading && !modal_state.selected_version.is_empty();
-                widgets::dialog_buttons(ui, |ui| {
-                    let ok = ui.add_enabled(can_ok, egui::Button::new(tr("OK"))).clicked();
-                    let cancel = ui.button(tr("Cancel")).clicked();
-                    (ok, cancel)
-                })
+                    ui.vertical(|ui| {
+                        let width = ui.available_width();
+                        let empty = tr_args("No versions are currently available for Minecraft %1", &[mc_version]);
+                        let outcome = Self::render_version_select_widget(
+                            ui,
+                            widgets::VersionSelectSpec {
+                                id_salt: "install_loader_versions",
+                                accessible_name: "Mod loader versions",
+                                width,
+                                section_height: 276.0,
+                                loading: modal_state.loading,
+                                error: modal_state.error.as_deref(),
+                                empty_message: &empty,
+                                star_tex_id: self.artwork.glyphs.get("star").map(|t| t.id()),
+                                allow_manual_entry: false,
+                                scroll_to_selection: scroll,
+                            },
+                            &mut modal_state.selected_version,
+                            &mut modal_state.filter,
+                            visible.len(),
+                            |idx| {
+                                let item = &modal_state.versions[visible[idx]];
+                                widgets::VersionTableCell {
+                                    version: &item.version,
+                                    kind: &item.kind,
+                                    release_time: &item.release_time,
+                                    recommended: item.recommended,
+                                    installed: item.version == installed,
+                                }
+                            },
+                        );
+                        if outcome.search_changed {
+                            modal_state.visible_versions(installed, true);
+                        }
+                        if outcome.retry_clicked {
+                            next_choice = Some(modal_state.choice);
+                        }
+                        confirm_install = outcome.double_clicked.is_some();
+                    });
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!modal_state.loading, egui::Button::new(tr("Refresh"))).clicked() {
+                        next_choice = Some(modal_state.choice);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let cancel = ui.add_sized([75.0, 24.0], egui::Button::new(tr("Cancel"))).clicked();
+                        let ok = ui.add_enabled(modal_state.can_install(),
+                            egui::Button::new(tr("OK")).min_size(vec2(75.0, 24.0))).clicked();
+                        (ok, cancel)
+                    }).inner
+                }).inner
             });
 
             if let Some(mut conflict_state) = modal_state.conflict.take() {
@@ -1762,9 +1736,13 @@ impl Launcher {
                 }
                 if let Some(choice) = next_choice {
                     self.spawn_install_loader_lookup(ctx, choice, mc_version);
-                } else if confirm_install
+                    if choice == modal_state.choice
+                        && let Some(fresh) = &mut self.editor_page_state.version_page.install_loader
+                    {
+                        fresh.filter = modal_state.filter;
+                    }
+                } else if parent_enabled && confirm_install && modal_state.can_install()
                     && let Some(uid) = modal_state.choice.uid()
-                    && !modal_state.selected_version.is_empty()
                 {
                     let conflicts = conflicting_enabled_loaders(uid, comps);
                     if conflicts.is_empty() {
@@ -1904,6 +1882,143 @@ mod tests {
         assert_eq!(entries[1].version, "compatible");
         assert!(entries[1].recommended);
         assert_eq!(entries[1].kind, "release");
+    }
+
+    #[test]
+    fn empty_component_suggests_uid_and_saves_only_on_accept() -> Result<()> {
+        use crate::ui::shell_tests::find_label_recursive;
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().into())?;
+        let instance = store.create("UID Test", "", "1.21.1", "default")?;
+        let ctx = Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        let comps = load_instance_components(&instance)?;
+        let uid = "org.multimc.custom.auditcomponent";
+        let mut draft = NewComponentModal { name: "Audit Component 42".into(), uid: String::new(), focus: true };
+        assert_eq!(draft.candidate(&comps).as_deref(), Some(uid));
+        draft.uid = "net.minecraft".into();
+        assert!(draft.candidate(&comps).is_none());
+        draft.uid = "local.audit.example".into();
+        assert_eq!(draft.candidate(&comps).as_deref(), Some("local.audit.example"));
+        draft.name.clear();
+        assert!(draft.candidate(&comps).is_none());
+        let render = |launcher: &mut Launcher, events| ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+            launcher.render_version_subdialogs(ctx, &instance, &comps, "1.21.1");
+        });
+        let patch = instance.path.join("patches").join(format!("{uid}.json"));
+        for button in ["Cancel", "OK"] {
+            launcher.editor_page_state.version_page.add_empty = Some(NewComponentModal {
+                name: String::new(), uid: String::new(), focus: true,
+            });
+            let _ = render(&mut launcher, vec![]);
+            let _ = render(&mut launcher, vec![]);
+            let _ = render(&mut launcher, vec![egui::Event::Text("Audit Component".into())]);
+            let out = render(&mut launcher, vec![]);
+            find_label_recursive(&out, uid)?;
+            let pos = find_label_recursive(&out, button)?;
+            for pressed in [true, false] {
+                let _ = render(&mut launcher, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            assert!(launcher.editor_page_state.version_page.add_empty.is_none());
+            assert_eq!(patch.exists(), button == "OK");
+        }
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(patch)?)?;
+        assert_eq!(json["version"], "1");
+        assert_eq!(json["name"], "Audit Component");
+        assert!(load_instance_components(&instance)?.iter().any(|c| c.uid == uid && c.is_custom));
+        Ok(())
+    }
+
+    #[test]
+    fn loader_pages_filter_visible_choices_and_mark_installed_before_saving() -> Result<()> {
+        use crate::ui::shell_tests::find_label_recursive;
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().into())?;
+        let instance = store.create_with_loader("Loader Test", "", "1.21.1", "grass",
+            Some(("net.fabricmc.fabric-loader", "0.16.10")), None)?;
+        let comps = load_instance_components(&instance)?;
+        let ctx = Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        let render = |launcher: &mut Launcher, events| ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0))),
+            events, ..Default::default()
+        }, |ctx| launcher.render_version_subdialogs(ctx, &instance, &comps, "1.8.9"));
+        let entry = |version: &str, recommended: bool, kind: &str| minecraft::LoaderVersionInfo {
+            version: version.into(), recommended, kind: kind.into(), release_time: "2016-04-02T00:00:00Z".into(),
+        };
+        let set_page = |launcher: &mut Launcher, choice, versions| {
+            let page = &mut launcher.editor_page_state.version_page;
+            page.install_loader = Some(InstallLoaderModal {
+                choice, request_id: 99, loading: true, filter: String::new(), versions: vec![],
+                selected_version: String::new(), error: None, conflict: None,
+            });
+            page.receive_loader_versions(99, Ok(versions));
+            let _ = render(launcher, vec![]);
+            render(launcher, vec![])
+        };
+        for choice in [ModLoaderChoice::NeoForge, ModLoaderChoice::Fabric, ModLoaderChoice::Quilt] {
+            let out = set_page(&mut launcher, choice, vec![]);
+            find_label_recursive(&out, "No versions are currently available for Minecraft 1.8.9")?;
+            assert!(!launcher.editor_page_state.version_page.install_loader.as_ref().unwrap().can_install());
+            if choice == ModLoaderChoice::Fabric {
+                let pos = find_label_recursive(&out, "Refresh")?;
+                for pressed in [true, false] {
+                    let _ = render(&mut launcher, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                        pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                    }]);
+                }
+                let page = &mut launcher.editor_page_state.version_page;
+                let refreshed = page.install_loader.as_ref().unwrap();
+                assert!(refreshed.loading && refreshed.request_id != 99 && !refreshed.can_install());
+                page.receive_loader_versions(99, Ok(vec![entry("stale", true, "release")]));
+                assert!(page.install_loader.as_ref().unwrap().versions.is_empty());
+            }
+        }
+        let out = set_page(&mut launcher, ModLoaderChoice::LiteLoader,
+            vec![entry("1.8.9-SNAPSHOT", true, "snapshot")]);
+        find_label_recursive(&out, "snapshot")?;
+        find_label_recursive(&out, "1.8.9-SNAPSHOT")?;
+        find_label_recursive(&out, &widgets::format_date("2016-04-02T00:00:00Z"))?;
+        let mut last = 0.0;
+        for choice in ModLoaderChoice::INSTALLABLE {
+            let pos = find_label_recursive(&out, choice.name())?;
+            assert!(pos.y > last);
+            last = pos.y;
+        }
+        find_label_recursive(&out, "Refresh")?;
+        let _ = set_page(&mut launcher, ModLoaderChoice::Forge, vec![
+            entry("11.15.1.2318", true, "release"), entry("11.15.1.1890", false, "release"),
+        ]);
+        let state = launcher.editor_page_state.version_page.install_loader.as_mut().unwrap();
+        assert_eq!(state.selected_version, "11.15.1.2318");
+        state.filter = "1890".into();
+        assert!(!state.can_install());
+        assert_eq!(state.visible_versions("", true), [1]);
+        assert_eq!(state.selected_version, "11.15.1.1890");
+        state.filter = "missing".into();
+        assert!(state.visible_versions("", true).is_empty());
+        assert!(!state.can_install());
+        let out = set_page(&mut launcher, ModLoaderChoice::Fabric, vec![
+            entry("0.20.1", true, "release"), entry("0.16.14", false, "release"), entry("0.16.10", false, "release"),
+        ]);
+        find_label_recursive(&out, "0.16.10 (installed)")?;
+        assert_eq!(launcher.editor_page_state.version_page.install_loader.as_ref().unwrap().selected_version, "0.16.10");
+        for label in ["0.16.14", "OK"] {
+            let pos = find_label_recursive(&out, label)?;
+            for pressed in [true, false] {
+                let _ = render(&mut launcher, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        }
+        let saved = load_instance_components(&instance)?;
+        assert!(saved.iter().any(|c| c.uid == "net.fabricmc.fabric-loader" && c.version == "0.16.14"));
+        assert!(saved.iter().any(|c| c.uid == "net.minecraft" && c.version == "1.21.1"));
+        Ok(())
     }
 
     #[test]
@@ -2206,12 +2321,20 @@ mod tests {
     #[test]
     #[ignore = "uses official Prism metadata for the audited Fabric upgrade"]
     fn live_fabric_upgrade_refreshes_the_editor_without_input() -> Result<()> {
+        check_live_upgrade("1.20.1", Some(("net.fabricmc.fabric-loader", "0.20.1")),
+            &["3.4.3-mojang", "26.4.1", "26.4.1", "0.20.1"])
+    }
+
+    #[test]
+    #[ignore = "uses official Prism metadata for the audited vanilla upgrade"]
+    fn live_vanilla_upgrade_refreshes_the_editor_without_input() -> Result<()> {
+        check_live_upgrade("1.12.2", None, &["3.4.3-mojang", "26.4.1"])
+    }
+
+    fn check_live_upgrade(from: &str, loader: Option<(&str, &str)>, expected: &[&str]) -> Result<()> {
         let root = tempfile::tempdir()?;
         let store = Store::new(root.path().to_owned())?;
-        let instance = store.create_with_loader(
-            "Upgrade", "", "1.20.1", "grass",
-            Some(("net.fabricmc.fabric-loader", "0.20.1")), None,
-        )?;
+        let instance = store.create_with_loader("Upgrade", "", from, "grass", loader, None)?;
         crate::instances::components::resolve_instance_dependencies(&store, &instance, false)?;
         let ctx = Context::default();
         let mut launcher = Launcher::new_with_context(&ctx, store);
@@ -2224,7 +2347,13 @@ mod tests {
             });
         };
         render(&mut launcher);
-        assert_eq!(launcher.editor_page_state.version_page.cached[2].version, "1.20.1");
+        let before = &launcher.editor_page_state.version_page.cached;
+        assert!(before.iter().any(|row| row.uid == "net.minecraft" && row.version == from));
+        if loader.is_some() {
+            assert_eq!(before[2].version, from);
+        } else {
+            assert!(before.iter().any(|row| row.uid == "org.lwjgl"));
+        }
         launcher.store.set_component_version(&instance, "net.minecraft", "26.4.1", true)?;
         launcher.editor_page_state.version_page.invalidate_with_deps();
         launcher.spawn_deps_sync(&ctx, &instance, false);
@@ -2239,8 +2368,9 @@ mod tests {
         for rows in [&page.cached, &load_instance_components(&instance)?] {
             assert_eq!(
                 rows.iter().map(|row| row.version.as_str()).collect::<Vec<_>>(),
-                ["3.4.3-mojang", "26.4.1", "26.4.1", "0.20.1"]
+                expected
             );
+            assert_eq!(rows[0].uid, "org.lwjgl3");
             assert!(rows.iter().all(|row| row.severity == ComponentSeverity::Good));
         }
         Ok(())

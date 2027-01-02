@@ -30,6 +30,8 @@ pub(super) struct AtlReview {
     loaders: Vec<String>,
     selection: BTreeSet<String>,
     pending_warning: Option<String>,
+    share_open: bool,
+    share_empty: bool,
     share_code: String,
     share: Request<BTreeSet<String>>,
     manual_mods: Vec<AtlMod>,
@@ -64,6 +66,8 @@ impl AtlReview {
             loaders,
             selection,
             pending_warning: None,
+            share_open: false,
+            share_empty: false,
             share_code: String::new(),
             share: Request::Idle,
             manual_mods: Vec::new(),
@@ -77,6 +81,7 @@ impl AtlReview {
                 if matches!(self.share, Request::Loading(expected) if expected == id) {
                     self.share.receive(id, result);
                     if let Some(selection) = self.share.ready() {
+                        self.share_open = false;
                         self.selection = selection
                             .intersection(
                                 &self
@@ -128,7 +133,10 @@ impl AtlReview {
             }
             ui.label(tr_args("Enable %1?", &[warning]));
             let (confirm, reject) = dialog_buttons(ui, |ui| {
-                (ui.button(tr("Enable")).clicked(), ui.button(tr("Cancel")).clicked())
+                (
+                    ui.button(tr("Enable")).clicked(),
+                    ui.button(tr("Cancel")).clicked(),
+                )
             });
             if confirm {
                 let name = warning.clone();
@@ -144,7 +152,14 @@ impl AtlReview {
                 &self.install.manifest.messages.install,
             ));
         }
-        if !self.loaders.is_empty() {
+        if !self.loaders.is_empty()
+            && self
+                .install
+                .manifest
+                .loader
+                .as_ref()
+                .is_some_and(|loader| loader.choose && !loader.recommended && !loader.latest)
+        {
             ui.horizontal(|ui| {
                 ui.label(tr("Loader version:"));
                 egui::ComboBox::from_id_salt("atl_loader")
@@ -175,10 +190,11 @@ impl AtlReview {
         if let Err(error) = &plan {
             ui.colored_label(ui.visuals().error_fg_color, format!("{error:#}"));
         }
-        let ready = plan.is_ok() && !matches!(self.share, Request::Loading(_));
+        let ready = plan.is_ok() && !self.share_open;
+        let action = if has_optional { "Install" } else { "Continue" };
         let (confirm, cancel) = dialog_buttons(ui, |ui| {
             (
-                ui.add_enabled(ready, egui::Button::new(tr("Continue")))
+                ui.add_enabled(ready, egui::Button::new(tr(action)))
                     .clicked(),
                 ui.button(tr("Cancel")).clicked(),
             )
@@ -204,6 +220,15 @@ impl AtlReview {
             .id_salt("atl_optional_mods")
             .max_height(185.0)
             .show(ui, |ui| {
+                let name_width = ui.available_width() * 0.4;
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [name_width, 20.0],
+                        egui::Label::new(egui::RichText::new(tr("Name")).strong()),
+                    );
+                    ui.strong(tr("Description"));
+                });
+                ui.separator();
                 for item in self
                     .install
                     .manifest
@@ -215,13 +240,23 @@ impl AtlReview {
                         || self.selection.contains(&item.name),
                         |items| items.iter().any(|selected| selected.name == item.name),
                     );
-                    ui.push_id(&item.name, |ui| {
+                    ui.horizontal(|ui| {
                         let row = ui
-                            .checkbox(&mut enabled, &item.name)
-                            .on_hover_text(&item.description);
+                            .allocate_ui_with_layout(
+                                egui::vec2(name_width, 20.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                    ui.checkbox(&mut enabled, &item.name)
+                                },
+                            )
+                            .inner;
                         if row.changed() {
                             changed = Some((item.name.clone(), enabled));
                         }
+                        let description = super::managed_pack::plain_html(&item.description);
+                        ui.add(egui::Label::new(&description).truncate())
+                            .on_hover_text(description);
                     });
                 }
             });
@@ -254,36 +289,71 @@ impl AtlReview {
             if ui.button(tr("Clear All")).clicked() {
                 self.selection.clear();
             }
+            if ui.button(tr("Use Share Code")).clicked() {
+                self.share_code.clear();
+                self.share = Request::Idle;
+                self.share_empty = false;
+                self.share_open = true;
+            }
         });
-        let loading = matches!(self.share, Request::Loading(_));
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.share_code)
-                    .hint_text(tr("Share Code"))
-                    .desired_width(170.0),
-            );
-            if ui
-                .add_enabled(
-                    !loading && !self.share_code.trim().is_empty(),
-                    egui::Button::new(tr("Use Share Code")),
-                )
-                .clicked()
-            {
-                let code = self.share_code.trim().to_owned();
+        if self.share_open && ui.is_enabled() {
+            self.show_share_dialog(ui.ctx(), tx);
+        }
+    }
+
+    fn show_share_dialog(&mut self, ctx: &egui::Context, tx: &mpsc::Sender<Event>) {
+        let mut submit = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::new("atl_share_code")).show(ctx, |ui| {
+            ui.set_width(310.0);
+            if let Request::Failed(error) = &self.share {
+                ui.heading(tr("Network error"));
+                ui.label(error);
+                (submit, cancel) = dialog_buttons(ui, |ui| {
+                    (
+                        ui.button(tr("Retry")).clicked(),
+                        ui.button(tr("Cancel")).clicked(),
+                    )
+                });
+            } else {
+                ui.heading(tr("Select a share code"));
+                if matches!(self.share, Request::Loading(_)) {
+                    ui.spinner();
+                    cancel = ui.button(tr("Cancel")).clicked();
+                    return;
+                }
+                ui.label(tr("Share code:"));
+                let field = ui.text_edit_singleline(&mut self.share_code);
+                if field.changed() {
+                    self.share_empty = false;
+                }
+                if self.share_empty {
+                    ui.colored_label(ui.visuals().error_fg_color, tr("No share code specified!"));
+                }
+                (submit, cancel) = dialog_buttons(ui, |ui| {
+                    (
+                        ui.button(tr("OK")).clicked(),
+                        ui.button(tr("Cancel")).clicked(),
+                    )
+                });
+                submit |= field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            }
+        });
+        if cancel || super::dialog_escape(ctx, &modal) {
+            self.share_open = false;
+            self.share = Request::Idle;
+        } else if submit {
+            let code = self.share_code.trim().to_owned();
+            self.share_empty = code.is_empty();
+            if !self.share_empty {
                 let pack = self.install.pack.clone();
                 let release = self.install.release.clone();
-                self.share = spawn_request(ui.ctx(), tx, move |id| {
+                self.share = spawn_request(ctx, tx, move |id| {
                     let result = atlauncher::fetch_share_code(&code)
                         .and_then(|response| response.selected_mods(&pack, &release));
                     Event::AtlReview(AtlReviewEvent::ShareCode(id, result))
                 });
             }
-            if loading {
-                ui.spinner();
-            }
-        });
-        if let Request::Failed(error) = &self.share {
-            ui.colored_label(ui.visuals().error_fg_color, error);
         }
     }
 
@@ -336,9 +406,9 @@ impl AtlReview {
         central_mods: &Path,
     ) -> (bool, bool) {
         ui.strong(tr("Manual downloads"));
-        ui.label(
-            tr("Download these files in your browser, then select or drop the downloaded files here."),
-        );
+        ui.label(tr(
+            "Download these files in your browser, then select or drop the downloaded files here.",
+        ));
         egui::ScrollArea::vertical()
             .max_height(225.0)
             .show(ui, |ui| {
@@ -413,7 +483,10 @@ impl AtlReview {
                 Event::AtlReview(AtlReviewEvent::ManualFiles(id, Ok(matched)))
             });
         }
-        let missing = self.manual_mods.len().saturating_sub(self.install.manual_files.len());
+        let missing = self
+            .manual_mods
+            .len()
+            .saturating_sub(self.install.manual_files.len());
         if missing == 0 {
             return (true, false);
         }
@@ -443,4 +516,111 @@ fn matches_file_name(item: &AtlMod, path: &Path) -> bool {
                 .extension()
                 .zip(Path::new(&item.file).extension())
                 .is_some_and(|(candidate, expected)| candidate.eq_ignore_ascii_case(expected))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn atlauncher_optional_table_and_share_dialog() -> Result<()> {
+        let pack: AtlPack = serde_json::from_value(json!({
+            "id":1, "type":"public", "name":"Test",
+            "versions":[{"version":"1","minecraft":"1.12.2"}]
+        }))?;
+        let release = pack.versions[0].clone();
+        let manifest = serde_json::from_value(json!({
+            "version":"1","minecraft":"1.12.2",
+            "mods":[{"name":"Extra", "url":"https://example.test/mod.jar", "file":"mod.jar",
+                "download":"direct", "type":"mods", "description":"Extra biomes",
+                "optional":true, "client":true}]
+        }))?;
+        let mut review = AtlReview::new(
+            pack,
+            release,
+            manifest,
+            AtlContentSource::new("https://example.test/")?,
+            vec!["fixed".into()],
+        );
+        let ctx = egui::Context::default();
+        let (tx, _rx) = mpsc::channel();
+        let frame = |review: &mut AtlReview, events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.set_width(440.0);
+                        review.show(ui, &tx, &Arc::default(), Path::new("."), Path::new("."));
+                    });
+                },
+            )
+        };
+        fn find(output: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
+            output.shapes.iter().rev().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text.trim() == label => {
+                    Some(t.pos + t.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+        }
+        let output = frame(&mut review, vec![]);
+        for name in ["Install", "Name", "Description", "Extra", "Extra biomes"] {
+            assert!(find(&output, name).is_some(), "{name}");
+        }
+        assert!(find(&output, "Loader version:").is_none());
+        let click = |review: &mut AtlReview, out: &egui::FullOutput, label| {
+            let pos = find(out, label).unwrap();
+            for pressed in [true, false] {
+                frame(
+                    review,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: egui::PointerButton::Primary,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+            frame(review, vec![]);
+            frame(review, vec![])
+        };
+        let output = click(&mut review, &output, "Use Share Code");
+        assert!(find(&output, "Share code:").is_some());
+        let output = click(&mut review, &output, "OK");
+        assert!(find(&output, "No share code specified!").is_some());
+        review.share = Request::Loading(7);
+        review.receive(AtlReviewEvent::ShareCode(
+            7,
+            Err(anyhow::anyhow!("response 403")),
+        ));
+        frame(&mut review, vec![]);
+        let output = frame(&mut review, vec![]);
+        assert!(find(&output, "Network error").is_some() && find(&output, "Retry").is_some());
+        review.share = Request::Loading(8);
+        frame(&mut review, vec![]);
+        let output = frame(&mut review, vec![]);
+        click(&mut review, &output, "Cancel");
+        assert!(!review.share_open);
+        review.receive(AtlReviewEvent::ShareCode(
+            8,
+            Ok(BTreeSet::from(["Extra".into()])),
+        ));
+        assert!(review.selection.is_empty());
+        review.share_open = true;
+        review.share = Request::Loading(9);
+        review.receive(AtlReviewEvent::ShareCode(
+            9,
+            Ok(BTreeSet::from(["Extra".into(), "Other".into()])),
+        ));
+        assert_eq!(review.selection, BTreeSet::from(["Extra".into()]));
+        assert!(!review.share_open);
+        Ok(())
+    }
 }

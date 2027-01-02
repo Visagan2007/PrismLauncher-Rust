@@ -597,11 +597,7 @@ impl ModpackBrowser {
             ui.add_space(4.0);
             ui.label(tr("External links:"));
             for (label, url) in links {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.label(format!("- {}:", tr(label)));
-                    ui.hyperlink_to(url, url);
-                });
+                ui.hyperlink_to(egui::RichText::new(tr(label)).underline(), url);
             }
         }
         ui.add_space(3.0);
@@ -661,58 +657,58 @@ impl ModpackBrowser {
     }
 
     fn filter_panel(&mut self, ui: &mut Ui, _height: f32) {
-        ui.label(tr("Minecraft version"));
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.minecraft_filter)
-                        .hint_text(tr("Any version"))
-                        .desired_width(ui.available_width()),
-                );
-                if response.lost_focus() {
-                    self.filters.minecraft_versions = self
-                        .minecraft_filter
-                        .split_whitespace()
-                        .map(str::to_owned)
-                        .collect();
+        ui.label(tr("Categories"));
+        match &self.categories {
+            Request::Ready(categories) => {
+                for category in categories {
+                    toggle_filter(ui, &mut self.filters.categories, category, category);
                 }
-                ui.separator();
-                ui.label(tr("Mod loaders"));
-                for (label, key) in [
-                    ("Fabric", "fabric"),
-                    ("Forge", "forge"),
-                    ("NeoForge", "neoforge"),
-                    ("Quilt", "quilt"),
-                ] {
-                    toggle_filter(ui, &mut self.filters.loaders, label, key);
+            }
+            Request::Failed(error) => {
+                ui.label(error);
+                if ui.button(tr("Retry")).clicked() {
+                    self.categories = Request::Idle;
                 }
-                ui.separator();
-                ui.label(tr("Release type"));
-                for (label, key) in [
-                    ("Release", "release"),
-                    ("Beta", "beta"),
-                    ("Alpha", "alpha"),
-                    ("Unknown", "unknown"),
-                ] {
-                    toggle_filter(ui, &mut self.filters.release_types, label, key);
-                }
-                ui.checkbox(&mut self.filters.open_source, tr("Open source only"));
-                ui.separator();
-                ui.label(tr("Categories"));
-                match &self.categories {
-                    Request::Ready(categories) => {
-                        for category in categories {
-                            toggle_filter(ui, &mut self.filters.categories, category, category);
-                        }
-                    }
-                    Request::Failed(error) => {
-                        ui.label(error);
-                        if ui.button(tr("Retry")).clicked() {
-                            self.categories = Request::Idle;
-                        }
-                    }
+            }
             _ => {
                 ui.spinner();
             }
         }
+        ui.separator();
+        ui.label(tr("Minecraft version"));
+        let response = ui.add(
+            egui::TextEdit::singleline(&mut self.minecraft_filter)
+                .hint_text(tr("Any version"))
+                .desired_width(ui.available_width()),
+        );
+        if response.lost_focus() {
+            self.filters.minecraft_versions = self
+                .minecraft_filter
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+        }
+        ui.separator();
+        ui.label(tr("Mod loaders"));
+        for (label, key) in [
+            ("Fabric", "fabric"),
+            ("Forge", "forge"),
+            ("NeoForge", "neoforge"),
+            ("Quilt", "quilt"),
+        ] {
+            toggle_filter(ui, &mut self.filters.loaders, label, key);
+        }
+        ui.separator();
+        ui.label(tr("Release type"));
+        for (label, key) in [
+            ("Release", "release"),
+            ("Beta", "beta"),
+            ("Alpha", "alpha"),
+            ("Unknown", "unknown"),
+        ] {
+            toggle_filter(ui, &mut self.filters.release_types, label, key);
+        }
+        ui.checkbox(&mut self.filters.open_source, tr("Open source only"));
     }
 }
 

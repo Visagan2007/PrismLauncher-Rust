@@ -1,4 +1,4 @@
-use crate::ui::localization::tr;
+use crate::ui::localization::{tr, tr_args};
 use std::{
     fs,
     io::{Cursor, Write},
@@ -13,7 +13,6 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     auth::Account,
-    instances::format_epoch_date,
     minecraft::LaunchTarget,
     shortcut,
     worlds::{WorldInfo, list_worlds_in_saves},
@@ -59,6 +58,20 @@ pub(super) struct ShortcutRequest {
 }
 
 impl ShortcutRequest {
+    pub(super) fn success_message(&self) -> String {
+        let kind = match &self.target {
+            Some(LaunchTarget::World(_)) => tr("world"),
+            Some(LaunchTarget::Server(_)) => tr("server"),
+            None => tr("instance"),
+        };
+        let message = match self.destination {
+            ShortcutDestination::Desktop => "Created a shortcut to this %1 on your desktop!",
+            ShortcutDestination::Applications => "Created a shortcut to this %1 in your applications folder!",
+            ShortcutDestination::Other => "Created a shortcut to this %1!",
+        };
+        tr_args(message, &[&kind]).to_string()
+    }
+
     pub(super) fn output_path(&self) -> Result<Option<PathBuf>> {
         let name = shortcut::file_name(&self.name);
         if self.destination == ShortcutDestination::Other {
@@ -247,7 +260,16 @@ impl ShortcutDraft {
         let ctx = ctx.clone();
         self.world_scan = Some(rx);
         thread::spawn(move || {
-            let _ = tx.send(list_worlds_in_saves(&game.join("saves")));
+            let worlds = list_worlds_in_saves(&game.join("saves")).map(|mut worlds| {
+                for world in &mut worlds {
+                    // Match World::lastPlayed without doing file I/O while painting the menu.
+                    if world.last_played.is_none() {
+                        world.last_played = level_dat_time(&world.path);
+                    }
+                }
+                worlds
+            });
+            let _ = tx.send(worlds);
             ctx.request_repaint();
         });
     }
@@ -286,12 +308,10 @@ impl ShortcutDraft {
     fn placeholder(&self, instance_name: &str, supported: bool) -> String {
         match self.target_kind(supported).filter(|_| self.join_target) {
             Some(JoinKind::World) => {
-                let world = self
-                    .world(supported)
-                    .map_or("", |world| world.level_name.as_str());
-                format!("{instance_name} - {world}")
+                let world = self.world(supported).map_or("", WorldInfo::display_name);
+                tr_args("%1 - %2", &[instance_name, world])
             }
-            Some(JoinKind::Server) => format!("{instance_name} - Server {}", self.server),
+            Some(JoinKind::Server) => tr_args("%1 - Server %2", &[instance_name, &self.server]),
             None => instance_name.to_owned(),
         }
     }
@@ -348,6 +368,7 @@ impl ShortcutDraft {
         ui: &mut Ui,
         instance_name: &str,
         accounts: &[Account],
+        faces: &[Option<egui::TextureId>],
         supported: bool,
         checking_world_support: bool,
         mut icon: impl FnMut(&mut Ui, &str),
@@ -399,7 +420,7 @@ impl ShortcutDraft {
                         let name = ui.add(
                             egui::TextEdit::singleline(&mut self.name)
                                 .desired_width(width)
-                                .hint_text(placeholder),
+                                .hint_text(egui::RichText::new(placeholder).color(ui.visuals().weak_text_color())),
                         );
                         enter = pressed_enter(ui, &name);
                         ui.end_row();
@@ -432,7 +453,12 @@ impl ShortcutDraft {
                             } else {
                                 account.username.as_str()
                             };
-                            ui.selectable_value(&mut self.account_index, index, item_label);
+                            ui.horizontal(|ui| {
+                                if let Some(Some(id)) = faces.get(index) {
+                                    ui.image((*id, vec2(16.0, 16.0)));
+                                }
+                                ui.selectable_value(&mut self.account_index, index, item_label);
+                            });
                         }
                     });
             });
@@ -525,14 +551,21 @@ impl ShortcutDraft {
     }
 }
 
+fn level_dat_time(path: &Path) -> Option<u64> {
+    let modified = fs::metadata(path.join("level.dat")).ok()?.modified().ok()?;
+    modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis().try_into().ok()
+}
+
 fn world_label(world: &WorldInfo) -> String {
-    let last_played = world
-        .last_played
+    let last_played = world.last_played
         .and_then(|millis| i64::try_from(millis).ok())
-        .map_or_else(String::new, format_epoch_date);
-    format!(
-        "{} [{}] - Last Played: {last_played}",
-        world.level_name, world.game_mode
+        .and_then(|millis| jiff::Timestamp::from_millisecond(millis).ok())
+        .map(|time| time.to_zoned_datetime(jiff::tz::TimeZone::system())
+            .strftime("%Y-%m-%dT%H:%M:%S").to_string())
+        .unwrap_or_default();
+    tr_args(
+        "%1 [%2] - Last Played: %3",
+        &[world.display_name(), &tr(&world.game_mode), &last_played],
     )
 }
 
@@ -580,6 +613,69 @@ mod tests {
             draft.request("Fixture", &[], false).unwrap().name,
             "Play With Friends"
         );
+    }
+
+    #[test]
+    fn shortcut_world_rows_use_local_iso_dates_and_the_selected_save() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut draft = ShortcutDraft::new("grass".into(), vec![ShortcutDestination::Other], None);
+        let level = fs::File::create(root.path().join("level.dat"))?;
+        let time = 1_755_305_109_000;
+        level.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(time))?;
+        let fallback = level_dat_time(root.path());
+        assert_eq!(fallback, Some(time));
+        for name in ["Aurora", "Boreal"] {
+            draft.worlds.push(WorldInfo {
+                folder_name: name.into(),
+                path: root.path().join(name),
+                level_name: if name == "Aurora" { name.into() } else { String::new() },
+                game_mode: "Survival".into(),
+                last_played: fallback,
+                seed: 0, hardcore: false, cheats: false, size_bytes: 0,
+            });
+        }
+        let local = jiff::Timestamp::from_millisecond(time as i64)?
+            .to_zoned_datetime(jiff::tz::TimeZone::system()).datetime();
+        assert_eq!(world_label(&draft.worlds[0]), format!("Aurora [Survival] - Last Played: {local}"));
+        assert_eq!(world_label(&draft.worlds[1]), format!("Boreal [Survival] - Last Played: {local}"));
+        let ctx = egui::Context::default();
+        let frame = |draft: &mut ShortcutDraft, events| {
+            let mut action = ShortcutDialogAction::KeepOpen;
+            let out = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(630.0, 490.0))),
+                events, ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    action = draft.show(ui, "Audit Copy", &[], &[], true, false, |_, _| {});
+                });
+            });
+            (out, action)
+        };
+        let click = |draft: &mut ShortcutDraft, label: &str| -> Result<ShortcutDialogAction> {
+            let _ = frame(draft, vec![]);
+            let (out, _) = frame(draft, vec![]);
+            let pos = crate::ui::shell_tests::find_label_recursive(&out, label)?;
+            let button = |pressed| egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            };
+            let _ = frame(draft, vec![egui::Event::PointerMoved(pos), button(true)]);
+            Ok(frame(draft, vec![button(false)]).1)
+        };
+        click(&mut draft, "Select a target to join on launch")?;
+        click(&mut draft, "World:")?;
+        assert_eq!(draft.placeholder("Audit Copy", true), "Audit Copy - Aurora");
+        let first = world_label(&draft.worlds[0]);
+        let second = world_label(&draft.worlds[1]);
+        click(&mut draft, &first)?;
+        click(&mut draft, &second)?;
+        let (out, _) = frame(&mut draft, vec![]);
+        crate::ui::shell_tests::find_label_recursive(&out, "Audit Copy - Boreal")?;
+        let ShortcutDialogAction::Create(request) = click(&mut draft, "OK")? else {
+            anyhow::bail!("Missing world shortcut request");
+        };
+        assert_eq!(request.name, "Audit Copy - Boreal");
+        assert_eq!(request.target, Some(LaunchTarget::World("Boreal".into())));
+        Ok(())
     }
 
     #[test]

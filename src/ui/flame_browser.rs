@@ -319,7 +319,7 @@ impl FlameBrowser {
                 .truncate()
                 .icon(super::browser_ui::combo_chevron_icon)
                 .show_ui(ui, |ui| {
-                    for sort in FlameSort::ALL {
+                    for sort in FlameSort::ALL.into_iter().filter(|s| !matches!(s, FlameSort::Category | FlameSort::GameVersion)) {
                         ui.selectable_value(&mut self.sort, sort, tr(sort.label()));
                     }
                 });
@@ -501,11 +501,6 @@ impl FlameBrowser {
         else {
             return;
         };
-        if let Some(url) = super::browser_ui::safe_http_url(pack.links.website_url.as_deref()) {
-            ui.hyperlink_to(&pack.name, url);
-        } else {
-            ui.strong(&pack.name);
-        }
         if !pack.authors.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -620,31 +615,6 @@ impl FlameBrowser {
     }
 
     fn filter_panel(&mut self, ui: &mut Ui, _height: f32) {
-        ui.label(tr("Minecraft version"));
-        let mc_edit = ui.add(
-            egui::TextEdit::singleline(&mut self.minecraft_filter)
-                .hint_text(tr("Any version"))
-                .desired_width(ui.available_width()),
-        );
-        if mc_edit.lost_focus() || pressed_enter(ui, &mc_edit) {
-            self.sync_minecraft_filter();
-        }
-        ui.separator();
-        ui.label(tr("Mod loaders"));
-        for (label, key) in [
-            ("Fabric", "fabric"),
-            ("Forge", "forge"),
-            ("NeoForge", "neoforge"),
-            ("Quilt", "quilt"),
-        ] {
-            toggle_filter(ui, &mut self.filters.loaders, label, key);
-        }
-        ui.separator();
-        ui.label(tr("Release type"));
-        for (label, key) in [("Release", "release"), ("Beta", "beta"), ("Alpha", "alpha")] {
-            toggle_filter(ui, &mut self.filters.release_types, label, key);
-        }
-        ui.separator();
         ui.label(tr("Categories"));
         match &self.categories {
             Request::Ready(categories) => {
@@ -678,6 +648,31 @@ impl FlameBrowser {
             _ => {
                 ui.spinner();
             }
+        }
+        ui.separator();
+        ui.label(tr("Minecraft version"));
+        let mc_edit = ui.add(
+            egui::TextEdit::singleline(&mut self.minecraft_filter)
+                .hint_text(tr("Any version"))
+                .desired_width(ui.available_width()),
+        );
+        if mc_edit.lost_focus() || pressed_enter(ui, &mc_edit) {
+            self.sync_minecraft_filter();
+        }
+        ui.separator();
+        ui.label(tr("Mod loaders"));
+        for (label, key) in [
+            ("Fabric", "fabric"),
+            ("Forge", "forge"),
+            ("NeoForge", "neoforge"),
+            ("Quilt", "quilt"),
+        ] {
+            toggle_filter(ui, &mut self.filters.loaders, label, key);
+        }
+        ui.separator();
+        ui.label(tr("Release type"));
+        for (label, key) in [("Release", "release"), ("Beta", "beta"), ("Alpha", "alpha")] {
+            toggle_filter(ui, &mut self.filters.release_types, label, key);
         }
     }
 }

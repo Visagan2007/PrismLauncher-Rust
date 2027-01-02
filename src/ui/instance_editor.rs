@@ -792,8 +792,15 @@ impl Launcher {
             },
         );
 
+        let mut upload = self.editor_page_state.confirm_log_upload.take();
+        self.show_log_upload_dialogs(ui, &instance.id, &mut upload);
+        self.editor_page_state.confirm_log_upload = upload;
+        !close_dialog
+    }
+
+    fn show_log_upload_dialogs(&mut self, ui: &mut Ui, owner: &str, upload: &mut Option<log::PendingLogUpload>) {
         let parent_enabled = ui.is_enabled();
-        if let Some(mut pending) = self.editor_page_state.confirm_log_upload.take() {
+        if let Some(mut pending) = upload.take() {
             match pending.stage {
                 log::LogUploadStage::ConfirmUpload => {
                     let host = paste_display_host(
@@ -820,7 +827,7 @@ impl Launcher {
                         parent_enabled,
                     ) {
                         MessageBoxResult::Pending => {
-                            self.editor_page_state.confirm_log_upload = Some(pending);
+                            *upload = Some(pending);
                         }
                         MessageBoxResult::Triggered("yes") => {
                             let line_count = pending.text.matches('\n').count();
@@ -829,7 +836,7 @@ impl Launcher {
                             {
                                 pending.stage = log::LogUploadStage::ConfirmTruncation { line_count };
                                 pending.msg_state = MessageBoxState::default();
-                                self.editor_page_state.confirm_log_upload = Some(pending);
+                                *upload = Some(pending);
                             } else {
                                 self.start_log_upload(ui.ctx(), pending);
                             }
@@ -871,7 +878,7 @@ impl Launcher {
                         parent_enabled,
                     ) {
                         MessageBoxResult::Pending => {
-                            self.editor_page_state.confirm_log_upload = Some(pending);
+                            *upload = Some(pending);
                         }
                         MessageBoxResult::Triggered("yes") => {
                             pending.text = log::truncate_log_for_mclogs(&pending.text);
@@ -895,7 +902,7 @@ impl Launcher {
             .editor_page_state
             .log_upload_result
             .as_ref()
-            .is_some_and(|(id, _, _)| *id == instance.id)
+            .is_some_and(|(id, _, _)| id == owner)
             && let Some((id, url, mut state)) = self.editor_page_state.log_upload_result.take()
         {
             let spec = MessageBoxSpec::information("log_upload_result", "Upload finished", "")
@@ -922,7 +929,6 @@ impl Launcher {
             }
         }
 
-        !close_dialog
     }
 
     pub(super) fn save_notes(&mut self, instance: &Instance, notes: &mut NotesDraft) -> bool {
@@ -943,18 +949,16 @@ impl Launcher {
 fn paste_display_host<'a>(service: &'a str, base_url: &'a str) -> std::borrow::Cow<'a, str> {
     let trimmed = base_url.trim().trim_end_matches('/');
     let default_base = crate::services::mclogs::paste_endpoint(service).map_or("", |(base, _)| base);
-    if !trimmed.is_empty()
-        && trimmed != default_base
-        && let Ok(url) = reqwest::Url::parse(trimmed)
-        && let Some(host) = url.host_str()
-    {
+    let endpoint = match service {
+        "mclo.gs" if trimmed.is_empty() || trimmed == default_base => crate::build_config::endpoints::mclogs_api(),
+        "paste.gg" if trimmed.is_empty() || trimmed == default_base => "https://api.paste.gg".to_owned(),
+        _ if trimmed.is_empty() => default_base.to_owned(),
+        _ => trimmed.to_owned(),
+    };
+    if let Ok(url) = reqwest::Url::parse(&endpoint) && let Some(host) = url.host_str() {
         return std::borrow::Cow::Owned(host.to_owned());
     }
-    if service == "mclo.gs" {
-        std::borrow::Cow::Borrowed("mclo.gs")
-    } else {
-        std::borrow::Cow::Borrowed(service)
-    }
+    std::borrow::Cow::Borrowed(service)
 }
 
 #[cfg(test)]
@@ -1687,7 +1691,7 @@ mod edit_instance_shell_tests {
             .context("Missing Confirm Upload title")?;
         label_pos(
             &confirm_out,
-            "You are about to upload \"Minecraft Log\" to mclo.gs.\nYou should double-check for personal information.\n\nAre you sure?",
+            "You are about to upload \"Minecraft Log\" to api.mclo.gs.\nYou should double-check for personal information.\n\nAre you sure?",
         )
         .context("Missing Confirm Upload body")?;
 

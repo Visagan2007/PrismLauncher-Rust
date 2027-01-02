@@ -41,10 +41,10 @@ struct McLogsResponse {
 /// Anonymizes log content by stripping user paths and sensitive tokens
 pub fn anonymize_log(log: &str) -> String {
     // 1. Replace Windows user directory paths: C:\Users\<Username>\ or C:/Users/<Username>/
-    let res = WIN_PATH_RE.replace_all(log, "${1}${2}Users${3}<user>${4}");
+    let res = WIN_PATH_RE.replace_all(log, "${1}${2}Users${3}********${4}");
 
     // 2. Replace Unix home paths while preserving /home/ vs /Users/
-    let res = UNIX_PATH_RE.replace_all(&res, "${1}${2}<user>${3}");
+    let res = UNIX_PATH_RE.replace_all(&res, "${1}${2}********${3}");
 
     // 3. Mask access tokens, bearer tokens, and refresh tokens
     let res = TOKEN_RE.replace_all(&res, "${1}${2}<redacted>");
@@ -176,7 +176,7 @@ mod tests {
         let clean = anonymize_log(raw);
         assert!(!clean.contains("Visagan"));
         assert!(!clean.contains("somerandomtokenhere"));
-        assert!(clean.contains("<user>"));
+        assert!(clean.contains("********"));
         assert!(clean.contains("<redacted>"));
     }
 
@@ -214,9 +214,9 @@ mod tests {
         assert!(!clean.contains("jsonSecret5678"), "{clean}");
         assert!(!clean.contains("bearerSecret12"), "{clean}");
         assert!(!clean.contains("0123456789abcdef0123456789abcdef"), "{clean}");
-        assert!(clean.contains("/Users/<user>/Library/Application Support/Prism"), "{clean}");
-        assert!(clean.contains("C:/Users/<user>/AppData/Roaming/Prism"), "{clean}");
-        assert!(clean.contains("/home/<user>/.local/share/Prism"), "{clean}");
+        assert!(clean.contains("/Users/********/Library/Application Support/Prism"), "{clean}");
+        assert!(clean.contains("C:/Users/********/AppData/Roaming/Prism"), "{clean}");
+        assert!(clean.contains("/home/********/.local/share/Prism"), "{clean}");
         assert!(clean.contains("https://example.com/home/public/file"), "{clean}");
     }
 

@@ -247,6 +247,29 @@ pub fn parse(input: &str) -> Vec<Block> {
 
         // 13. General paragraph
         lines.next();
+        // A standalone Markdown image can have a multi-line description (FTB).
+        // Only advance the real iterator once a complete image has been parsed.
+        let mut joined = String::new();
+        let mut trimmed = trimmed;
+        if trimmed.starts_with("![") && !trimmed.contains(']') {
+            let mut rest = lines.clone();
+            joined.push_str(trimmed);
+            while let Some(next) = rest.next() {
+                let next = next.trim();
+                if next.is_empty() || next.starts_with("![") {
+                    break;
+                }
+                joined.push(' ');
+                joined.push_str(next);
+                if next.contains(']') {
+                    if parse_md_image(&joined).is_some() {
+                        trimmed = &joined;
+                        lines = rest;
+                    }
+                    break;
+                }
+            }
+        }
         let alignment = paragraph_alignment(trimmed, &containers);
         let spans = parse_in_context(trimmed, &mut containers);
         let mut content = spans.iter().filter(|span| !matches!(span,

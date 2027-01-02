@@ -746,7 +746,9 @@ fn valid_file_name(name: &str) -> Result<PathBuf> {
             && !matches!(name, "." | ".."),
         "Invalid CurseForge resource filename"
     );
-    Ok(PathBuf::from(name))
+    // Match FS::RemoveInvalidPathChars after rejecting path components and
+    // control characters. Java treats '!' as a separator inside jar URLs.
+    Ok(PathBuf::from(name.replace(['<', '>', '"', '|', '?', '*', '!'], "-")))
 }
 
 fn open_manual_file(metadata: &FlameResolvedFile, path: &Path) -> Result<File> {
@@ -1442,6 +1444,67 @@ mod tests {
     use zip::{ZipWriter, write::SimpleFileOptions};
 
     #[test]
+    #[ignore = "requires PRISM_LATE_PACK_FIXTURE with pack.zip and mods, and the public CurseForge API"]
+    fn live_late_pack_install_matches_reference_after_skip() -> Result<()> {
+        use crate::curseforge::{CurseForgeClient, download_file};
+        let fixture = PathBuf::from(std::env::var_os("PRISM_LATE_PACK_FIXTURE").context("Missing fixture")?);
+        let reference = fixture.join("mods");
+        let pack = Store::prepare_flame_pack_file(File::open(fixture.join("pack.zip"))?)?;
+        let client = CurseForgeClient::from_config()?;
+        let refs: Vec<_> = pack.manifest.files.values().cloned().collect();
+        let mut files = client.resolve_pack_files(&refs)?;
+        let cancelled = AtomicBool::new(false);
+        crate::curseforge::resolve_modrinth_fallback(&mut files, true, &cancelled);
+        let mut manual = BTreeMap::new();
+        let mut skipped = Vec::new();
+        for file in &files {
+            if file.download_url.is_none() {
+                let path = reference.join(valid_file_name(&file.file_name)?);
+                if path.is_file() {
+                    manual.insert(file.file_id, path);
+                } else {
+                    skipped.push(file.file_id);
+                }
+            }
+        }
+        assert!(!manual.contains_key(&2568579) && !skipped.contains(&2568579));
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().join("launcher"))?;
+        let mut fetched = false;
+        let instance = store.install_flame_pack(pack, &files, FlameInstallOptions {
+            name: None, group: "", icon: "default", managed: None,
+            enabled_optional: &[], manual_files: &manual, skipped_blocked: &skipped,
+            allow_untrusted: true, cancelled: Some(&cancelled), on_progress: None,
+        }, |file| {
+            if file.file_id == 2568579 {
+                fetched = true;
+                return download_file(file, &cancelled, |_, _| {});
+            }
+            // Use the retained files as a cache. Normal size and hash checks still run.
+            Ok(File::open(reference.join(valid_file_name(&file.file_name)?))?)
+        })?;
+        assert!(fetched);
+        let list = |dir: &Path| -> Result<BTreeSet<_>> {
+            let mut names = BTreeSet::new();
+            for item in fs::read_dir(dir)? {
+                let item = item?;
+                if item.path().extension().is_some_and(|ext| ext == "jar") {
+                    names.insert(item.file_name());
+                }
+            }
+            Ok(names)
+        };
+        let actual = instance.game_dir().join("mods");
+        let expected = list(&reference)?;
+        assert_eq!(expected.len(), 265);
+        assert_eq!(list(&actual)?, expected);
+        for name in expected {
+            assert!(fs::read(actual.join(&name))? == fs::read(reference.join(&name))?, "{name:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "downloads and updates a public CurseForge modpack in a temporary fixture"]
     fn live_curseforge_installs_and_updates_managed_pack() -> Result<()> {
         use crate::curseforge::{CurseForgeClient, download_file, download_file_for_job};
@@ -1491,6 +1554,8 @@ mod tests {
         let updated_mc = updated_pack.manifest.minecraft.version.clone();
         let verify_installed = |instance: &Instance, files: &[FlameResolvedFile]| -> Result<()> {
             for file in files {
+                let filename = valid_file_name(&file.file_name)?;
+                let disabled = valid_file_name(&format!("{}.disabled", file.file_name))?;
                 let mut candidates = [
                     "mods",
                     "resourcepacks",
@@ -1501,10 +1566,7 @@ mod tests {
                 .into_iter()
                 .flat_map(|folder| {
                     let base = instance.game_dir().join(folder);
-                    [
-                        base.join(&file.file_name),
-                        base.join(format!("{}.disabled", file.file_name)),
-                    ]
+                    [base.join(&filename), base.join(&disabled)]
                 })
                 .filter(|path| path.is_file());
                 let candidate = candidates
@@ -1761,7 +1823,7 @@ mod tests {
         };
         let bytes = b"verified fixture";
         let resolved = [
-            resolved_file(1, "required.jar", Some("https://fixture.example/r"), bytes),
+            resolved_file(1, "!mixinbooter-10.6.jar", Some("https://fixture.example/r"), bytes),
             resolved_file(2, "optional.jar", Some("https://fixture.example/o"), bytes),
             resolved_file(3, "manual.jar", None, bytes),
             resolved_file(4, "blocked.jar", None, bytes),
@@ -1827,7 +1889,8 @@ mod tests {
                 .is_err()
         );
         let mut colliding = resolved.clone();
-        colliding[0].file_name = "optional.jar.disabled".into();
+        colliding[0].file_name = "!optional.jar.disabled".into();
+        colliding[1].file_name = "-optional.jar".into();
         assert!(
             store
                 .install_flame_pack(prepare()?, &colliding, options(), unexpected)
@@ -1846,7 +1909,8 @@ mod tests {
         assert_eq!(installed.group, "Imports");
         assert_eq!(installed.icon, "steve");
         let game = installed.game_dir();
-        assert_eq!(fs::read(game.join("mods/required.jar"))?, bytes);
+        assert_eq!(fs::read(game.join("mods/-mixinbooter-10.6.jar"))?, bytes);
+        assert!(!game.join("mods/!mixinbooter-10.6.jar").exists());
         assert_eq!(fs::read(game.join("mods/optional.jar.disabled"))?, bytes);
         assert_eq!(fs::read(game.join("mods/manual.jar"))?, bytes);
         assert_eq!(fs::read(game.join("mods/bundled.jar"))?, b"fixture");
